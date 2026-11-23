@@ -38,7 +38,7 @@ import {
   Video
 } from 'lucide-react';
 
-import { ROOMS, AMENITIES, GALLERY_ITEMS, TESTIMONIALS, SAFARI_HERO_LODGE, SAFARI_DINING, SAFARI_RHINO, SAFARI_LODGE_LOGO, SAFARI_CULINARY_DINING, SAFARI_CAMP_BONFIRE } from './data';
+import { ROOMS, AMENITIES, GALLERY_ITEMS, TESTIMONIALS, SAFARI_LODGE_LOGO } from './data';
 import { Room, BookingSubmission, GalleryItem, Testimonial, Amenity } from './types';
 import BookingModal from './components/BookingModal';
 import WhatsAppFloat from './components/WhatsAppFloat';
@@ -244,9 +244,7 @@ export default function App() {
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
 
   const buildThreeRooms = (sourceRooms?: Room[]): Room[] => {
-    const backupRooms: Room[] = Array.isArray((backupData as any)?.rooms) ? (backupData as any).rooms : [];
-    const pickValidImage = (idx: number, fallbackUrl: string) => {
-      const candidate = sourceRooms?.[idx]?.imageUrl || backupRooms?.[idx]?.imageUrl;
+    const pickValidImage = (candidate: string | undefined, fallbackUrl: string) => {
       if (
         candidate &&
         !candidate.includes('localhost:') &&
@@ -261,48 +259,65 @@ export default function App() {
     };
 
     return [
-      { ...ROOMS[0], imageUrl: pickValidImage(0, ROOMS[0].imageUrl), secondaryImageUrl: sourceRooms?.[0]?.secondaryImageUrl || ROOMS[0].secondaryImageUrl },
-      { ...ROOMS[1], imageUrl: pickValidImage(1, ROOMS[1].imageUrl), secondaryImageUrl: sourceRooms?.[1]?.secondaryImageUrl || ROOMS[1].secondaryImageUrl },
-      { ...ROOMS[2], imageUrl: pickValidImage(2, ROOMS[2].imageUrl), secondaryImageUrl: sourceRooms?.[2]?.secondaryImageUrl || ROOMS[2].secondaryImageUrl }
+      {
+        ...ROOMS[0],
+        imageUrl: pickValidImage(sourceRooms?.[0]?.imageUrl, ROOMS[0].imageUrl),
+        secondaryImageUrl: pickValidImage(sourceRooms?.[0]?.secondaryImageUrl, ROOMS[0].secondaryImageUrl || '')
+      },
+      {
+        ...ROOMS[1],
+        imageUrl: pickValidImage(sourceRooms?.[1]?.imageUrl, ROOMS[1].imageUrl),
+        secondaryImageUrl: pickValidImage(sourceRooms?.[1]?.secondaryImageUrl, ROOMS[1].secondaryImageUrl || '')
+      },
+      {
+        ...ROOMS[2],
+        imageUrl: pickValidImage(sourceRooms?.[2]?.imageUrl, ROOMS[2].imageUrl),
+        secondaryImageUrl: pickValidImage(sourceRooms?.[2]?.secondaryImageUrl, ROOMS[2].secondaryImageUrl || '')
+      }
     ];
   };
 
   // Dynamic state loaded on mount, using local storage or fallback to static data
   const [rooms, setRooms] = useState<Room[]>(() => {
+    const clearedAllPhotos = localStorage.getItem('safari_clear_all_photos_v1');
     const saved = localStorage.getItem('safari_dynamic_rooms');
     const migrated3Boxes = localStorage.getItem('safari_rooms_3boxes_v1');
     if (saved) {
       try {
-        const parsed: Room[] = JSON.parse(saved);
-        if (!migrated3Boxes) {
-          return buildThreeRooms(parsed);
-        }
-        // Auto-repair stale paths stored in user's browser localStorage cache and ensure secondaryImageUrl exists
-        return parsed.map((room, idx) => {
-          const fallback = ROOMS.find(r => r.id === room.id) || ROOMS[idx];
-          if (fallback) {
-            const isStale = !room.imageUrl || 
-                            room.imageUrl.includes('localhost:') || 
-                            room.imageUrl.includes('127.0.0.1:') || 
-                            room.imageUrl.includes('0.0.0.0:') ||
-                            room.imageUrl.includes('/src/assets/images/') ||
-                            room.imageUrl === '[object Object]';
-            const hasValidSecond = Boolean(
-              room.secondaryImageUrl &&
-              !room.secondaryImageUrl.includes('localhost:') &&
-              !room.secondaryImageUrl.includes('127.0.0.1:') &&
-              !room.secondaryImageUrl.includes('0.0.0.0:') &&
-              !room.secondaryImageUrl.includes('/src/assets/images/') &&
-              room.secondaryImageUrl !== '[object Object]'
-            );
-            return {
-              ...room,
-              imageUrl: isStale ? fallback.imageUrl : room.imageUrl,
-              secondaryImageUrl: hasValidSecond ? room.secondaryImageUrl : fallback.secondaryImageUrl
-            };
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const baseRooms = !migrated3Boxes
+            ? buildThreeRooms(parsed)
+            : parsed.map((room, idx) => {
+                const fallback = ROOMS.find(r => r.id === room.id) || ROOMS[idx];
+                if (fallback) {
+                  const isStale = !room.imageUrl ||
+                                  room.imageUrl.includes('localhost:') ||
+                                  room.imageUrl.includes('127.0.0.1:') ||
+                                  room.imageUrl.includes('0.0.0.0:') ||
+                                  room.imageUrl.includes('/src/assets/images/') ||
+                                  room.imageUrl === '[object Object]';
+                  const hasValidSecond = Boolean(
+                    room.secondaryImageUrl &&
+                    !room.secondaryImageUrl.includes('localhost:') &&
+                    !room.secondaryImageUrl.includes('127.0.0.1:') &&
+                    !room.secondaryImageUrl.includes('0.0.0.0:') &&
+                    !room.secondaryImageUrl.includes('/src/assets/images/') &&
+                    room.secondaryImageUrl !== '[object Object]'
+                  );
+                  return {
+                    ...room,
+                    imageUrl: isStale ? '' : room.imageUrl,
+                    secondaryImageUrl: hasValidSecond ? room.secondaryImageUrl : ''
+                  };
+                }
+                return room;
+              });
+          if (!clearedAllPhotos) {
+            return baseRooms.map(room => ({ ...room, imageUrl: '', secondaryImageUrl: '' }));
           }
-          return room;
-        });
+          return baseRooms;
+        }
       } catch (e) {
         console.error(e);
       }
@@ -313,26 +328,16 @@ export default function App() {
   const [roomPhotoIndices, setRoomPhotoIndices] = useState<Record<string, number>>({});
 
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>(() => {
+    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
+      return GALLERY_ITEMS;
+    }
     const saved = localStorage.getItem('safari_dynamic_gallery');
     if (saved) {
       try {
-        const parsed: GalleryItem[] = JSON.parse(saved);
-        // Auto-repair stale paths stored in user's browser localStorage cache
-        return parsed.map(item => {
-          const fallback = GALLERY_ITEMS.find(g => g.id === item.id);
-          if (fallback) {
-            const isStale = !item.imageUrl || 
-                            item.imageUrl.includes('localhost:') || 
-                            item.imageUrl.includes('127.0.0.1:') || 
-                            item.imageUrl.includes('0.0.0.0:') ||
-                            item.imageUrl.includes('/src/assets/images/') ||
-                            item.imageUrl === '[object Object]';
-            if (isStale) {
-              return { ...item, imageUrl: fallback.imageUrl };
-            }
-          }
-          return item;
-        });
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
       } catch (e) {
         console.error(e);
       }
@@ -353,7 +358,10 @@ export default function App() {
     const saved = localStorage.getItem('safari_dynamic_amenities');
     if (saved) {
       try {
-        return ensureAirConditioningAmenity(JSON.parse(saved));
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return ensureAirConditioningAmenity(parsed);
+        }
       } catch (e) {
         console.error(e);
       }
@@ -365,7 +373,10 @@ export default function App() {
     const saved = localStorage.getItem('safari_dynamic_testimonials');
     if (saved) {
       try {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed;
+        }
       } catch (e) {
         console.error(e);
       }
@@ -374,29 +385,20 @@ export default function App() {
   });
 
    const [heroBgImage, setHeroBgImage] = useState<string>(() => {
+    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
+      return '';
+    }
     const saved = localStorage.getItem('safari_dynamic_hero_bg');
     if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && saved !== '[object Object]') {
-      const isStale = saved.includes('localhost:') || 
-                      saved.includes('127.0.0.1:') || 
+      const isStale = saved.includes('localhost:') ||
+                      saved.includes('127.0.0.1:') ||
                       saved.includes('0.0.0.0:') ||
                       saved.includes('/src/assets/images/');
       if (!isStale) {
         return saved;
       }
     }
-    // Pull the gorgeous hero background from backupData if available
-    if (backupData && typeof backupData === 'object' && Array.isArray((backupData as any).galleryItems)) {
-      const gallery = (backupData as any).galleryItems;
-      const viewItem = gallery.find((item: any) => item.title === 'View' || item.id === 'g-1781021834340');
-      if (viewItem && viewItem.imageUrl) {
-        return viewItem.imageUrl;
-      }
-      if (gallery[0] && gallery[0].imageUrl) {
-        return gallery[0].imageUrl;
-      }
-    }
-    // Deep fallback to a gorgeous, premium Unsplash resort courtyard image if SAFARI_HERO_LODGE fails or is falsy
-    return SAFARI_HERO_LODGE || 'https://images.unsplash.com/photo-1540555700478-4be289fbecef?auto=format&fit=crop&w=1920&q=80';
+    return '';
   });
 
   const [heroBgVideo, setHeroBgVideo] = useState<string>(() => {
@@ -572,9 +574,12 @@ export default function App() {
     return SAFARI_LODGE_LOGO;
   });
 
-  const DEFAULT_OWNER_PHOTO = 'https://images.unsplash.com/photo-1560250097-0b93528c311a?auto=format&fit=crop&w=800&q=80';
+  const DEFAULT_OWNER_PHOTO = '';
 
   const [ownerPhotoImage, setOwnerPhotoImage] = useState<string>(() => {
+    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
+      return '';
+    }
     const saved = localStorage.getItem('safari_dynamic_owner_photo');
     if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && saved !== '[object Object]') {
       return saved;
@@ -592,14 +597,17 @@ export default function App() {
     return DEFAULT_OWNER_NAME;
   });
 
-  const DEFAULT_DINING_PHOTOS = [SAFARI_DINING, SAFARI_CULINARY_DINING, SAFARI_CAMP_BONFIRE];
+  const DEFAULT_DINING_PHOTOS = ['', '', ''];
 
   const [diningPhotos, setDiningPhotos] = useState<string[]>(() => {
+    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
+      return DEFAULT_DINING_PHOTOS;
+    }
     const saved = localStorage.getItem('safari_dynamic_dining_photos');
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((p: unknown) => typeof p === 'string' && p.trim() !== '')) {
+        if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((p: unknown) => typeof p === 'string')) {
           return parsed;
         }
       } catch (e) {
@@ -610,9 +618,12 @@ export default function App() {
   });
   const [diningPhotoIndex, setDiningPhotoIndex] = useState(0);
 
-  const DEFAULT_SAURAHA_PHOTOS = [SAFARI_RHINO, SAFARI_CAMP_BONFIRE, SAFARI_HERO_LODGE];
+  const DEFAULT_SAURAHA_PHOTOS: string[] = [];
 
   const [saurahaPhotos, setSaurahaPhotos] = useState<string[]>(() => {
+    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
+      return DEFAULT_SAURAHA_PHOTOS;
+    }
     const saved = localStorage.getItem('safari_dynamic_sauraha_photos');
     if (saved) {
       try {
@@ -632,7 +643,11 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    if (typeof window !== 'undefined' && 'indexedDB' in window) {
+    if (
+      localStorage.getItem('safari_clear_all_photos_v1') &&
+      typeof window !== 'undefined' &&
+      'indexedDB' in window
+    ) {
       loadSaurahaPhotosFromIDB()
         .then((stored) => {
           if (!active || !stored) return;
@@ -678,28 +693,12 @@ export default function App() {
     return localStorage.getItem('safari_enquiry_gmail') || 'safarilodgechitwan@gmail.com';
   });
 
-  // Auto-apply the uploaded backup JSON file if first time loading (excluding rooms, handled by 3-room migration)
+  // Auto-apply non-photo backup data on first load (excluding rooms and photos)
   useEffect(() => {
     const backupApplied = localStorage.getItem('safari_applied_backup_2026-06-16');
     if (!backupApplied && backupData && typeof backupData === 'object') {
       try {
         let applied = false;
-        if (Array.isArray((backupData as any).galleryItems)) {
-          setGalleryItems((backupData as any).galleryItems);
-          localStorage.setItem('safari_dynamic_gallery', JSON.stringify((backupData as any).galleryItems));
-          applied = true;
-          
-          // Extrapolate the custom hero background from the backup database
-          const gallery = (backupData as any).galleryItems;
-          const viewItem = gallery.find((item: any) => item.title === 'View' || item.id === 'g-1781021834340');
-          if (viewItem && viewItem.imageUrl) {
-            setHeroBgImage(viewItem.imageUrl);
-            localStorage.setItem('safari_dynamic_hero_bg', viewItem.imageUrl);
-          } else if (gallery[0] && gallery[0].imageUrl) {
-            setHeroBgImage(gallery[0].imageUrl);
-            localStorage.setItem('safari_dynamic_hero_bg', gallery[0].imageUrl);
-          }
-        }
         if (Array.isArray((backupData as any).testimonials)) {
           setTestimonials((backupData as any).testimonials);
           localStorage.setItem('safari_dynamic_testimonials', JSON.stringify((backupData as any).testimonials));
@@ -734,7 +733,10 @@ export default function App() {
       let existingRooms: Room[] | undefined;
       try {
         const saved = localStorage.getItem('safari_dynamic_rooms');
-        if (saved) existingRooms = JSON.parse(saved);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) existingRooms = parsed;
+        }
       } catch (e) {
         console.error(e);
       }
@@ -742,6 +744,31 @@ export default function App() {
       setRooms(nextRooms);
       localStorage.setItem('safari_dynamic_rooms', JSON.stringify(nextRooms));
       localStorage.setItem('safari_rooms_3boxes_v1', 'true');
+    }
+
+    const clearedAllPhotos = localStorage.getItem('safari_clear_all_photos_v1');
+    if (!clearedAllPhotos) {
+      localStorage.removeItem('safari_dynamic_hero_bg');
+      localStorage.removeItem('safari_dynamic_owner_photo');
+      localStorage.removeItem('safari_dynamic_dining_photos');
+      localStorage.removeItem('safari_dynamic_sauraha_photos');
+      localStorage.removeItem('safari_dynamic_gallery');
+      setHeroBgImage('');
+      setOwnerPhotoImage('');
+      setDiningPhotos(['', '', '']);
+      setSaurahaPhotos([]);
+      setGalleryItems([]);
+      setRooms(prev => {
+        const stripped = prev.map(r => ({ ...r, imageUrl: '', secondaryImageUrl: '' }));
+        localStorage.setItem('safari_dynamic_rooms', JSON.stringify(stripped));
+        return stripped;
+      });
+      if (typeof window !== 'undefined' && 'indexedDB' in window) {
+        clearSaurahaPhotosFromIDB().catch((err) =>
+          console.error('Failed to clear cached Sauraha photos from IndexedDB', err)
+        );
+      }
+      localStorage.setItem('safari_clear_all_photos_v1', 'true');
     }
 
     const migratedAcAmenity = localStorage.getItem('safari_amenities_ac_v1');
@@ -1083,8 +1110,8 @@ export default function App() {
       capacity: 2,
       view: 'Lodge Gardens & Forest View',
       priceNpr: 15000,
-      imageUrl: 'https://images.unsplash.com/photo-1618773928121-c32242e63f39?auto=format&fit=crop&w=1200&q=80',
-      secondaryImageUrl: 'https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: '',
+      secondaryImageUrl: '',
       amenities: ['Air Conditioning', 'Comfort'],
       highlight: 'Cozy garden retreat'
     });
@@ -1105,8 +1132,8 @@ export default function App() {
       capacity: Number(roomForm.capacity) || 2,
       view: roomForm.view || 'Jungle View',
       priceNpr: Number(roomForm.priceNpr) || 12000,
-      imageUrl: roomForm.imageUrl || 'https://images.unsplash.com/photo-1618773928121-c32242e63f39?auto=format&fit=crop&w=1200&q=80',
-      secondaryImageUrl: roomForm.secondaryImageUrl || 'https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80',
+      imageUrl: roomForm.imageUrl || '',
+      secondaryImageUrl: roomForm.secondaryImageUrl || '',
       amenities: roomAmenityInput.split(',').map(s => s.trim()).filter(Boolean),
       highlight: roomForm.highlight || 'Comfort guaranteed'
     };
@@ -1147,7 +1174,7 @@ export default function App() {
       id: 'g-' + Date.now(),
       title: '',
       category: 'Lodge',
-      imageUrl: 'https://images.unsplash.com/photo-1540555700478-4be289fbecef?auto=format&fit=crop&w=1200&q=80'
+      imageUrl: ''
     });
   };
 
@@ -1329,10 +1356,19 @@ export default function App() {
       localStorage.removeItem('safari_dynamic_gallery');
       localStorage.removeItem('safari_dynamic_testimonials');
       localStorage.removeItem('safari_dynamic_amenities');
+      localStorage.removeItem('safari_dynamic_hero_bg');
+      localStorage.removeItem('safari_dynamic_owner_photo');
+      localStorage.removeItem('safari_dynamic_dining_photos');
+      localStorage.removeItem('safari_dynamic_sauraha_photos');
       setRooms(ROOMS);
       setGalleryItems(GALLERY_ITEMS);
       setTestimonials(TESTIMONIALS);
       setAmenities(AMENITIES);
+      setHeroBgImage('');
+      setOwnerPhotoImage('');
+      setDiningPhotos(DEFAULT_DINING_PHOTOS);
+      setSaurahaPhotos(DEFAULT_SAURAHA_PHOTOS);
+      clearSaurahaPhotosFromIDB().catch(err => console.error(err));
       setEditingRoomId(null);
       setEditingGalleryId(null);
       setEditingTestimonialId(null);
@@ -1540,6 +1576,9 @@ export default function App() {
     setReviewsIndex((prev) => (prev === testimonials.length - 1 ? 0 : prev + 1));
   };
 
+  const hasHeroMedia = Boolean((heroBgImage && heroBgImage.trim()) || (heroBgVideo && heroBgVideo.trim()));
+  const useLightHeader = isScrolled || !hasHeroMedia;
+
   return (
     <div className="min-h-screen bg-warm-white text-teal-dark font-sans selection:bg-brass selection:text-teal-dark antialiased w-full overflow-x-hidden">
       
@@ -1565,7 +1604,7 @@ export default function App() {
           
           {/* Brand Logo & Name */}
           <a href="#home" className="flex items-center gap-2 sm:gap-3 lg:gap-4 group focus:outline-none focus:ring-1 focus:ring-brass p-1 rounded-md min-w-0 shrink-0">
-            <div className={`w-14 h-14 sm:w-20 sm:h-20 lg:w-24 lg:h-24 rounded-full overflow-hidden border transition-all duration-300 bg-white flex-shrink-0 flex items-center justify-center p-0.5 shadow-sm group-hover:border-brass ${isScrolled ? 'border-teal-dark/25' : 'border-brass/35'}`}>
+            <div className={`w-14 h-14 sm:w-20 sm:h-20 lg:w-24 lg:h-24 rounded-full overflow-hidden border transition-all duration-300 bg-white flex-shrink-0 flex items-center justify-center p-0.5 shadow-sm group-hover:border-brass ${useLightHeader ? 'border-teal-dark/25' : 'border-brass/35'}`}>
               <img 
                 src={brandLogoImage} 
                 className="w-full h-full object-contain rounded-full" 
@@ -1574,7 +1613,7 @@ export default function App() {
               />
             </div>
             <div className="flex flex-col min-w-0">
-              <h1 className={`font-serif font-bold text-[20px] sm:text-3xl md:text-[28px] lg:text-4xl leading-tight tracking-wide sm:tracking-wider uppercase whitespace-nowrap transition-colors duration-300 ${isScrolled ? 'text-teal-dark' : 'text-warm-white'}`}>
+              <h1 className={`font-serif font-bold text-[20px] sm:text-3xl md:text-[28px] lg:text-4xl leading-tight tracking-wide sm:tracking-wider uppercase whitespace-nowrap transition-colors duration-300 ${useLightHeader ? 'text-teal-dark' : 'text-warm-white'}`}>
                 Safari Wildlife
               </h1>
               <p className="text-[9px] sm:text-[10px] md:text-xs text-brass uppercase font-bold font-mono tracking-widest leading-none mt-1 whitespace-nowrap">
@@ -1584,7 +1623,7 @@ export default function App() {
           </a>
 
           {/* Nav Links */}
-          <nav className={`hidden md:flex items-center md:gap-3 lg:gap-5 xl:gap-7 font-mono md:text-[10px] lg:text-xs uppercase md:tracking-wider lg:tracking-widest font-bold whitespace-nowrap transition-all duration-300 ${isScrolled ? 'text-teal-dark/95' : 'text-warm-white'}`}>
+          <nav className={`hidden md:flex items-center md:gap-3 lg:gap-5 xl:gap-7 font-mono md:text-[10px] lg:text-xs uppercase md:tracking-wider lg:tracking-widest font-bold whitespace-nowrap transition-all duration-300 ${useLightHeader ? 'text-teal-dark/95' : 'text-warm-white'}`}>
             <a href="#home" className="hover:text-brass transition-colors py-1">Home</a>
             <a href="#suites" className="hover:text-brass transition-colors py-1">Suites</a>
             <a href="#dining" className="hover:text-brass transition-colors py-1">Dining</a>
@@ -1596,7 +1635,7 @@ export default function App() {
           {/* Call Button Beside Menu */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 flex-nowrap">
             <div className="hidden xl:block text-right mr-1">
-              <span className={`block text-[10px] uppercase font-mono tracking-widest transition-colors duration-300 ${isScrolled ? 'text-teal-dark/50' : 'text-warm-white/65'}`}>Direct Booking Support</span>
+              <span className={`block text-[10px] uppercase font-mono tracking-widest transition-colors duration-300 ${useLightHeader ? 'text-teal-dark/50' : 'text-warm-white/65'}`}>Direct Booking Support</span>
               <span className="text-xs font-mono font-bold text-brass">
                 +977 970-0863273
               </span>
@@ -1615,7 +1654,7 @@ export default function App() {
             {/* Hamburger 3-Line Menu Bar */}
             <button
               onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-              className={`md:hidden p-1 rounded transition-colors focus:outline-none focus:ring-1 focus:ring-brass ${isScrolled ? 'text-teal-dark hover:bg-teal-dark/5' : 'text-warm-white hover:bg-white/10'}`}
+              className={`md:hidden p-1 rounded transition-colors focus:outline-none focus:ring-1 focus:ring-brass ${useLightHeader ? 'text-teal-dark hover:bg-teal-dark/5' : 'text-warm-white hover:bg-white/10'}`}
               id="mobile-menu-toggle"
               aria-label="Toggle Navigation Drawer"
             >
@@ -1626,50 +1665,48 @@ export default function App() {
       </header>
 
       {/* HERO SECTION */}
-      <section id="home" className="relative min-h-screen pt-36 md:pt-40 pb-24 md:pb-36 flex items-center justify-center overflow-hidden bg-teal-dark group">
+      <section id="home" className={`relative min-h-screen pt-36 md:pt-40 pb-24 md:pb-36 flex items-center justify-center overflow-hidden group ${hasHeroMedia ? 'bg-teal-dark' : 'bg-white border-b border-brass/20'}`}>
         
         {/* Parallax Background Imagery / Video */}
-        <div className="absolute inset-0">
-          <img
-            src={heroBgImage}
-            alt="Safari Wildlife Lodge Courtyard"
-            className="w-full h-full object-cover opacity-100"
-            referrerPolicy="no-referrer"
-            onError={(e) => {
-              console.warn("Primary hero background asset failed, loading premium Unsplash fallback");
-              e.currentTarget.src = "https://images.unsplash.com/photo-1540555700478-4be289fbecef?auto=format&fit=crop&w=1920&q=80";
-            }}
-          />
-          {heroBgVideo && (() => {
-            const heroMedia = resolveHeroVideoMedia(heroBgVideo);
-            if (heroMedia.isYoutube) {
+        {hasHeroMedia && (
+          <div className="absolute inset-0">
+            {heroBgImage && (
+              <img
+                src={heroBgImage}
+                alt="Safari Wildlife Lodge Courtyard"
+                className="w-full h-full object-cover opacity-100"
+                referrerPolicy="no-referrer"
+              />
+            )}
+            {heroBgVideo && (() => {
+              const heroMedia = resolveHeroVideoMedia(heroBgVideo);
+              if (heroMedia.isYoutube) {
+                return (
+                  <iframe
+                    key={heroMedia.src}
+                    src={heroMedia.src}
+                    title="Hero Background Video"
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    className="absolute inset-0 w-full h-full pointer-events-none scale-[1.35] border-0"
+                  />
+                );
+              }
               return (
-                <iframe
+                <video
                   key={heroMedia.src}
                   src={heroMedia.src}
-                  title="Hero Background Video"
-                  allow="autoplay; encrypted-media; picture-in-picture"
-                  className="absolute inset-0 w-full h-full pointer-events-none scale-[1.35] border-0"
+                  poster={heroBgImage || undefined}
+                  autoPlay
+                  loop
+                  muted
+                  playsInline
+                  preload="auto"
+                  className="absolute inset-0 w-full h-full object-cover opacity-100"
                 />
               );
-            }
-            return (
-              <video
-                key={heroMedia.src}
-                src={heroMedia.src}
-                poster={heroBgImage}
-                autoPlay
-                loop
-                muted
-                playsInline
-                preload="auto"
-                className="absolute inset-0 w-full h-full object-cover opacity-100"
-              />
-            );
-          })()}
-          <div className="absolute inset-0 bg-gradient-to-t from-teal-dark via-teal-dark/15 to-transparent" />
-          <div className="absolute inset-0 bg-black/20" />
-        </div>
+            })()}
+          </div>
+        )}
 
         {/* Hero Text Contents */}
         <div className="relative z-10 max-w-6xl mx-auto px-4 text-center space-y-12 w-full">
@@ -1690,7 +1727,7 @@ export default function App() {
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 1, delay: 0.3 }}
-              className="font-serif text-5xl md:text-7xl lg:text-8xl text-warm-white font-medium leading-[1.05] tracking-tight text-shadow"
+              className={`font-serif text-5xl md:text-7xl lg:text-8xl font-medium leading-[1.05] tracking-tight ${hasHeroMedia ? 'text-warm-white text-shadow' : 'text-teal-dark'}`}
             >
               Safari Wildlife <br className="hidden sm:inline" />
               <span className="text-brass italic">Lodge & Camp</span>
@@ -1700,7 +1737,7 @@ export default function App() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               transition={{ duration: 1, delay: 0.6 }}
-              className="text-warm-white/85 max-w-xl mx-auto text-sm md:text-base tracking-wide font-normal"
+              className={`max-w-xl mx-auto text-sm md:text-base tracking-wide font-normal ${hasHeroMedia ? 'text-warm-white/85' : 'text-teal-dark/75'}`}
             >
               Stay Close to Nature, Closer to Adventure. Experience the pristine beauty of Chitwan National Park with our comfortable rustic rooms and warm, local hospitality.
             </motion.p>
@@ -1721,7 +1758,7 @@ export default function App() {
               </button>
               <a
                 href="#suites"
-                className="w-full sm:flex-1 px-8 py-4 sm:py-5 bg-warm-white/10 hover:bg-warm-white text-warm-white hover:text-teal-dark border border-warm-white/30 font-serif font-bold text-lg sm:text-xl uppercase tracking-widest rounded-lg transition-all"
+                className={`w-full sm:flex-1 px-8 py-4 sm:py-5 font-serif font-bold text-lg sm:text-xl uppercase tracking-widest rounded-lg transition-all border ${hasHeroMedia ? 'bg-warm-white/10 hover:bg-warm-white text-warm-white hover:text-teal-dark border-warm-white/30' : 'bg-white hover:bg-teal-dark text-teal-dark hover:text-warm-white border-teal-dark/25'}`}
               >
                 View Our Rooms
               </a>
@@ -1736,25 +1773,25 @@ export default function App() {
             className="flex items-center justify-center gap-4 sm:gap-8 pt-10 max-w-4xl mx-auto flex-nowrap overflow-x-auto scrollbar-none px-6"
           >
             {/* Bubble 1: Wifi */}
-            <div className="bg-[#09321f]/65 backdrop-blur-md border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0">
+            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
               <Wifi className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className="text-warm-white text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono">
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Wifi
               </span>
             </div>
 
             {/* Bubble 2: Free Parking */}
-            <div className="bg-[#09321f]/65 backdrop-blur-md border border-brass/45 hover:border-brass px-4 py-1.5 rounded-xl flex items-center gap-2.5 transition-all duration-300 shadow-sm group shrink-0">
+            <div className={`border border-brass/45 hover:border-brass px-4 py-1.5 rounded-xl flex items-center gap-2.5 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
               <Car className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className="text-warm-white text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono text-left leading-tight">
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono text-left leading-tight ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Free<br />Parking
               </span>
             </div>
 
             {/* Bubble 3: Breakfast */}
-            <div className="bg-[#09321f]/65 backdrop-blur-md border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0">
+            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
               <Utensils className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className="text-warm-white text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono">
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Breakfast
               </span>
             </div>
@@ -1764,7 +1801,7 @@ export default function App() {
 
         {/* Elegant bottom section divider indicator */}
         <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-10 animate-bounce hidden lg:block">
-          <a href="#highlights" className="text-warm-white/60 hover:text-brass transition-colors" title="Scroll down">
+          <a href="#highlights" className={`hover:text-brass transition-colors ${hasHeroMedia ? 'text-warm-white/60' : 'text-teal-dark/50'}`} title="Scroll down">
             <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 14l-7 7m0 0l-7-7m7 7V3" />
             </svg>
@@ -1844,7 +1881,7 @@ export default function App() {
                 const currentPhoto = saurahaPhotos[safeIdx];
                 return (
                   <>
-                    <div className="relative h-[320px] sm:h-[440px] md:h-[520px] w-full bg-warm-cream rounded-2xl overflow-hidden border border-brass/25 shadow-md">
+                    <div className={`relative h-[320px] sm:h-[440px] md:h-[520px] w-full rounded-2xl overflow-hidden border border-brass/30 bg-white ${saurahaPhotos.length > 0 ? 'shadow-md' : ''}`}>
                       {saurahaPhotos.length > 0 && currentPhoto && (
                         <button
                           type="button"
@@ -1891,11 +1928,7 @@ export default function App() {
                             />
                           </motion.div>
                         </AnimatePresence>
-                      ) : (
-                        <div className="w-full h-full flex items-center justify-center text-teal-dark/70 bg-warm-cream px-4 text-center">
-                          <span className="font-mono text-xs">No Sauraha photos added yet. Upload photos from cPanel.</span>
-                        </div>
-                      )}
+                      ) : null}
                     </div>
 
                     {saurahaPhotos.length > 1 && (
@@ -1981,66 +2014,70 @@ export default function App() {
                 className="bg-[#f4f7f9] rounded-lg border border-brass/25 hover:border-brass/50 overflow-hidden flex flex-col justify-between shadow-sm hover:shadow-md transition-all duration-300 relative group"
               >
                 {/* Clean Image Banner (2 Photos per Room) */}
-                <div className="relative h-64 sm:h-72 overflow-hidden bg-warm-cream">
-                  <img
-                    src={activePhotoSrc}
-                    alt={`${room.name} - Photo ${activePhotoIdx + 1}`}
-                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
-                    referrerPolicy="no-referrer"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setZoomedPhoto({ src: activePhotoSrc, alt: `${room.name} (Photo ${activePhotoIdx + 1}/${roomPhotos.length})` })}
-                    aria-label={`View full photo of ${room.name}`}
-                    title="View full photo"
-                    className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-                  >
-                    <Eye className="w-4 h-4" />
-                  </button>
-
-                  {roomPhotos.length > 1 && (
+                <div className="relative h-64 sm:h-72 overflow-hidden bg-white border-b border-brass/20">
+                  {roomPhotos.length > 0 && activePhotoSrc ? (
                     <>
+                      <img
+                        src={activePhotoSrc}
+                        alt={`${room.name} - Photo ${activePhotoIdx + 1}`}
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
+                        referrerPolicy="no-referrer"
+                      />
                       <button
                         type="button"
-                        onClick={() =>
-                          setRoomPhotoIndices(prev => ({
-                            ...prev,
-                            [room.id]: (activePhotoIdx - 1 + roomPhotos.length) % roomPhotos.length
-                          }))
-                        }
-                        aria-label={`Previous photo of ${room.name}`}
-                        className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-7 h-7 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
+                        onClick={() => setZoomedPhoto({ src: activePhotoSrc, alt: `${room.name} (Photo ${activePhotoIdx + 1}/${roomPhotos.length})` })}
+                        aria-label={`View full photo of ${room.name}`}
+                        title="View full photo"
+                        className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <Eye className="w-4 h-4" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRoomPhotoIndices(prev => ({
-                            ...prev,
-                            [room.id]: (activePhotoIdx + 1) % roomPhotos.length
-                          }))
-                        }
-                        aria-label={`Next photo of ${room.name}`}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-7 h-7 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
-                      >
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                      <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-sm">
-                        {roomPhotos.map((_, pIdx) => (
+
+                      {roomPhotos.length > 1 && (
+                        <>
                           <button
-                            key={pIdx}
                             type="button"
-                            onClick={() => setRoomPhotoIndices(prev => ({ ...prev, [room.id]: pIdx }))}
-                            aria-label={`Show photo ${pIdx + 1} of ${room.name}`}
-                            className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                              pIdx === activePhotoIdx ? 'w-4 bg-brass' : 'w-1.5 bg-white/60 hover:bg-white'
-                            }`}
-                          />
-                        ))}
-                      </div>
+                            onClick={() =>
+                              setRoomPhotoIndices(prev => ({
+                                ...prev,
+                                [room.id]: (activePhotoIdx - 1 + roomPhotos.length) % roomPhotos.length
+                              }))
+                            }
+                            aria-label={`Previous photo of ${room.name}`}
+                            className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-7 h-7 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
+                          >
+                            <ChevronLeft className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRoomPhotoIndices(prev => ({
+                                ...prev,
+                                [room.id]: (activePhotoIdx + 1) % roomPhotos.length
+                              }))
+                            }
+                            aria-label={`Next photo of ${room.name}`}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-7 h-7 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
+                          >
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                          <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-sm">
+                            {roomPhotos.map((_, pIdx) => (
+                              <button
+                                key={pIdx}
+                                type="button"
+                                onClick={() => setRoomPhotoIndices(prev => ({ ...prev, [room.id]: pIdx }))}
+                                aria-label={`Show photo ${pIdx + 1} of ${room.name}`}
+                                className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                                  pIdx === activePhotoIdx ? 'w-4 bg-brass' : 'w-1.5 bg-white/60 hover:bg-white'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        </>
+                      )}
                     </>
-                  )}
+                  ) : null}
                 </div>
 
                 {/* Simplified Info Box */}
@@ -2106,15 +2143,17 @@ export default function App() {
             Our Hotel Tour And Updates
           </h2>
 
-          <div className="w-full max-w-4xl mx-auto aspect-video rounded-xl overflow-hidden border border-brass/30">
-            <video
-              key={updatesVideoUrl || 'updates-video-player'}
-              src={updatesVideoUrl || undefined}
-              controls
-              playsInline
-              preload="metadata"
-              className="w-full h-full object-cover"
-            />
+          <div className={`w-full max-w-4xl mx-auto aspect-video rounded-xl overflow-hidden border border-brass/30 ${updatesVideoUrl ? '' : 'bg-white'}`}>
+            {updatesVideoUrl ? (
+              <video
+                key={updatesVideoUrl}
+                src={updatesVideoUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="w-full h-full object-cover"
+              />
+            ) : null}
           </div>
         </div>
       </section>
@@ -2150,61 +2189,72 @@ export default function App() {
               transition={{ duration: 0.7 }}
               className="lg:col-span-6"
             >
-              <div className="relative h-80 sm:h-[420px] rounded-2xl overflow-hidden border border-brass/30 shadow-md group bg-warm-cream">
-                <img
-                  src={diningPhotos[diningPhotoIndex % diningPhotos.length]}
-                  alt={`Safari Dining Area - Photo ${(diningPhotoIndex % diningPhotos.length) + 1}`}
-                  className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                  referrerPolicy="no-referrer"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    setZoomedPhoto({
-                      src: diningPhotos[diningPhotoIndex % diningPhotos.length],
-                      alt: `Safari Dining Area (Photo ${(diningPhotoIndex % diningPhotos.length) + 1}/${diningPhotos.length})`
-                    })
-                  }
-                  aria-label="View full photo of Safari Dining Area"
-                  title="View full photo"
-                  className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-                >
-                  <Eye className="w-4 h-4" />
-                </button>
-                {diningPhotos.length > 1 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setDiningPhotoIndex(prev => (prev - 1 + diningPhotos.length) % diningPhotos.length)}
-                      aria-label="Previous Dining Area photo"
-                      className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDiningPhotoIndex(prev => (prev + 1) % diningPhotos.length)}
-                      aria-label="Next Dining Area photo"
-                      className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                    <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 rounded-full bg-black/50 backdrop-blur-sm">
-                      {diningPhotos.map((_, dIdx) => (
-                        <button
-                          key={dIdx}
-                          type="button"
-                          onClick={() => setDiningPhotoIndex(dIdx)}
-                          aria-label={`Show dining photo ${dIdx + 1}`}
-                          className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                            dIdx === diningPhotoIndex % diningPhotos.length ? 'w-5 bg-brass' : 'w-1.5 bg-white/60 hover:bg-white'
-                          }`}
+              {(() => {
+                const activeDiningPhotos = diningPhotos.filter((p): p is string => Boolean(p && p.trim()));
+                const activeIdx = activeDiningPhotos.length > 0 ? diningPhotoIndex % activeDiningPhotos.length : 0;
+                const activeSrc = activeDiningPhotos[activeIdx];
+                return (
+                  <div className={`relative h-80 sm:h-[420px] rounded-2xl overflow-hidden border border-brass/30 group bg-white ${activeDiningPhotos.length > 0 ? 'shadow-md' : ''}`}>
+                    {activeDiningPhotos.length > 0 && activeSrc ? (
+                      <>
+                        <img
+                          src={activeSrc}
+                          alt={`Safari Dining Area - Photo ${activeIdx + 1}`}
+                          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                          referrerPolicy="no-referrer"
                         />
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomedPhoto({
+                              src: activeSrc,
+                              alt: `Safari Dining Area (Photo ${activeIdx + 1}/${activeDiningPhotos.length})`
+                            })
+                          }
+                          aria-label="View full photo of Safari Dining Area"
+                          title="View full photo"
+                          className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        {activeDiningPhotos.length > 1 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setDiningPhotoIndex(prev => (prev - 1 + activeDiningPhotos.length) % activeDiningPhotos.length)}
+                              aria-label="Previous Dining Area photo"
+                              className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDiningPhotoIndex(prev => (prev + 1) % activeDiningPhotos.length)}
+                              aria-label="Next Dining Area photo"
+                              className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-black/50 hover:bg-brass text-white hover:text-teal-dark flex items-center justify-center transition-all cursor-pointer"
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </button>
+                            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 rounded-full bg-black/50 backdrop-blur-sm">
+                              {activeDiningPhotos.map((_, dIdx) => (
+                                <button
+                                  key={dIdx}
+                                  type="button"
+                                  onClick={() => setDiningPhotoIndex(dIdx)}
+                                  aria-label={`Show dining photo ${dIdx + 1}`}
+                                  className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                                    dIdx === activeIdx ? 'w-5 bg-brass' : 'w-1.5 bg-white/60 hover:bg-white'
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                          </>
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+                );
+              })()}
             </motion.div>
 
             {/* Right Column - Dining Details */}
@@ -2306,7 +2356,7 @@ export default function App() {
               >
                 <div className="flex items-start sm:items-center gap-4 sm:gap-5 flex-1">
                   {/* Empty Logo Box (Directly upload logo from cPanel) */}
-                  <div className="w-12 h-12 rounded-xl bg-brass/10 flex items-center justify-center shrink-0 border border-brass/30 overflow-hidden">
+                  <div className="w-12 h-12 rounded-xl bg-white flex items-center justify-center shrink-0 border border-brass/30 overflow-hidden">
                     {amen.logoUrl ? (
                       <img
                         src={amen.logoUrl}
@@ -2374,25 +2424,26 @@ export default function App() {
 
           {/* Hotel Owner Photo Box & Name */}
           <div className="pt-4 flex flex-col items-center text-center space-y-3">
-            <div className="relative w-64 sm:w-72 h-72 sm:h-80 rounded-2xl overflow-hidden border-2 border-brass/40 bg-warm-white shadow-md group">
-              <img
-                src={ownerPhotoImage}
-                alt={ownerName}
-                className="w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  e.currentTarget.src = DEFAULT_OWNER_PHOTO;
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => setZoomedPhoto({ src: ownerPhotoImage, alt: ownerName })}
-                aria-label={`View full photo of ${ownerName}`}
-                title="View full photo"
-                className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-              >
-                <Eye className="w-4 h-4" />
-              </button>
+            <div className={`relative w-64 sm:w-72 h-72 sm:h-80 rounded-2xl overflow-hidden border-2 border-brass/40 bg-white group ${ownerPhotoImage ? 'shadow-md' : ''}`}>
+              {ownerPhotoImage ? (
+                <>
+                  <img
+                    src={ownerPhotoImage}
+                    alt={ownerName}
+                    className="w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
+                    referrerPolicy="no-referrer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setZoomedPhoto({ src: ownerPhotoImage, alt: ownerName })}
+                    aria-label={`View full photo of ${ownerName}`}
+                    title="View full photo"
+                    className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
+                  >
+                    <Eye className="w-4 h-4" />
+                  </button>
+                </>
+              ) : null}
             </div>
             <h3 className="font-serif text-xl sm:text-2xl font-bold text-teal-dark tracking-tight">
               {ownerName}
@@ -2425,7 +2476,7 @@ export default function App() {
           <div className="relative max-w-7xl mx-auto px-4 md:px-12 mb-10 group">
             
             {/* Main Interactive Stage */}
-            <div className="relative h-[400px] sm:h-[550px] md:h-[650px] lg:h-[750px] w-full bg-warm-cream rounded-2xl overflow-hidden border border-brass/25 shadow-md">
+            <div className={`relative h-[400px] sm:h-[550px] md:h-[650px] lg:h-[750px] w-full bg-white rounded-2xl overflow-hidden border border-brass/30 ${filteredGallery.length > 0 ? 'shadow-md' : ''}`}>
               {filteredGallery.length > 0 && filteredGallery[galleryIndex] && (
                 <button
                   type="button"
@@ -2473,11 +2524,7 @@ export default function App() {
                     />
                   </motion.div>
                 </AnimatePresence>
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-teal-dark bg-warm-cream">
-                  <span className="font-mono text-xs">No media found for this category</span>
-                </div>
-              )}
+              ) : null}
             </div>
 
             {/* Slider Navigation Arrows */}
@@ -3340,7 +3387,7 @@ export default function App() {
                                     value={roomForm.imageUrl}
                                     onChange={(e) => setRoomForm({ ...roomForm, imageUrl: e.target.value })}
                                     className="w-full bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono text-xs"
-                                    placeholder="https://images.unsplash.com/..."
+                                    placeholder="https://..."
                                   />
                                 </div>
                                 
@@ -3398,7 +3445,7 @@ export default function App() {
                                     value={roomForm.secondaryImageUrl || ''}
                                     onChange={(e) => setRoomForm({ ...roomForm, secondaryImageUrl: e.target.value })}
                                     className="w-full bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono text-xs"
-                                    placeholder="https://images.unsplash.com/..."
+                                    placeholder="https://..."
                                   />
                                 </div>
                                 
@@ -3441,12 +3488,16 @@ export default function App() {
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {rooms.map((room) => (
                         <div key={room.id} className="bg-zinc-900/50 rounded p-4 border border-zinc-800 flex gap-4">
-                          <img
-                            src={room.imageUrl}
-                            alt={room.name}
-                            className="w-24 h-24 object-cover rounded border border-zinc-800 bg-zinc-950"
-                            referrerPolicy="no-referrer"
-                          />
+                          {room.imageUrl ? (
+                            <img
+                              src={room.imageUrl}
+                              alt={room.name}
+                              className="w-24 h-24 object-cover rounded border border-zinc-800 bg-zinc-950 shrink-0"
+                              referrerPolicy="no-referrer"
+                            />
+                          ) : (
+                            <div className="w-24 h-24 rounded border border-zinc-800 bg-zinc-950 shrink-0" />
+                          )}
                           <div className="flex-1 flex flex-col justify-between">
                             <div>
                               <div className="flex justify-between items-start">
@@ -3560,7 +3611,7 @@ export default function App() {
                                     value={galleryForm.imageUrl}
                                     onChange={(e) => setGalleryForm({ ...galleryForm, imageUrl: e.target.value })}
                                     className="w-full bg-zinc-900 border border-zinc-805 rounded px-2.5 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono text-xs"
-                                    placeholder="https://images.unsplash.com/..."
+                                    placeholder="https://..."
                                   />
                                 </div>
                                 
@@ -3604,12 +3655,14 @@ export default function App() {
                       {galleryItems.map((item) => (
                         <div key={item.id} className="bg-zinc-900/40 rounded border border-zinc-850 p-2 group flex flex-col justify-between">
                           <div className="relative aspect-video rounded overflow-hidden bg-zinc-950 mb-2">
-                            <img
-                              src={item.imageUrl}
-                              alt={item.title}
-                              className="w-full h-full object-cover transition duration-300 group-hover:scale-105"
-                              referrerPolicy="no-referrer"
-                            />
+                            {item.imageUrl ? (
+                              <img
+                                src={item.imageUrl}
+                                alt={item.title}
+                                className="w-full h-full object-cover transition duration-300 group-hover:scale-105"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : null}
                           </div>
                           <div className="space-y-2 flex-1 flex flex-col justify-between">
                             <p className="text-[11px] text-zinc-200 line-clamp-1 truncate font-mono" title={item.title}>
@@ -3682,7 +3735,7 @@ export default function App() {
                               value={saurahaPhotoUrlInput}
                               onChange={(e) => setSaurahaPhotoUrlInput(e.target.value)}
                               className="flex-1 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
-                              placeholder="https://images.unsplash.com/..."
+                              placeholder="https://..."
                             />
                             <button
                               type="button"
@@ -4048,12 +4101,14 @@ export default function App() {
                         <div className="space-y-3">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Owner Photo</span>
                           <div className="flex items-center justify-center bg-zinc-950 rounded-lg border border-zinc-850 h-[145px] overflow-hidden">
-                            <img
-                              src={ownerPhotoImage}
-                              alt="Active Owner Photo"
-                              className="w-full h-full object-cover object-top"
-                              referrerPolicy="no-referrer"
-                            />
+                            {ownerPhotoImage ? (
+                              <img
+                                src={ownerPhotoImage}
+                                alt="Active Owner Photo"
+                                className="w-full h-full object-cover object-top"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : null}
                           </div>
                           <div>
                             <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 mb-1 font-semibold">Owner Name</label>
@@ -4070,11 +4125,11 @@ export default function App() {
                           </div>
                           <button
                             onClick={() => {
-                              setOwnerPhotoImage(DEFAULT_OWNER_PHOTO);
+                              setOwnerPhotoImage('');
                               localStorage.removeItem('safari_dynamic_owner_photo');
                               setOwnerName(DEFAULT_OWNER_NAME);
                               localStorage.removeItem('safari_dynamic_owner_name');
-                              triggerAdminStatus('🔄 Owner photo and name restored to default!');
+                              triggerAdminStatus('🔄 Owner photo cleared and name restored to default!');
                             }}
                             className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                           >
@@ -4138,12 +4193,14 @@ export default function App() {
                               Dining Photo {dIdx + 1}
                             </span>
                             <div className="h-28 rounded overflow-hidden border border-zinc-800 bg-zinc-900">
-                              <img
-                                src={photo}
-                                alt={`Dining Preview ${dIdx + 1}`}
-                                className="w-full h-full object-cover"
-                                referrerPolicy="no-referrer"
-                              />
+                              {photo ? (
+                                <img
+                                  src={photo}
+                                  alt={`Dining Preview ${dIdx + 1}`}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : null}
                             </div>
                             <label className="block w-full text-center py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-[10px] uppercase font-bold rounded cursor-pointer transition">
                               Upload Photo {dIdx + 1}
@@ -4216,7 +4273,7 @@ export default function App() {
                                 value={saurahaPhotoUrlInput}
                                 onChange={(e) => setSaurahaPhotoUrlInput(e.target.value)}
                                 className="flex-1 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
-                                placeholder="https://images.unsplash.com/..."
+                                placeholder="https://..."
                               />
                               <button
                                 type="button"
@@ -4383,7 +4440,7 @@ export default function App() {
                               <video
                                 key={heroMedia.src}
                                 src={heroMedia.src}
-                                poster={heroBgImage}
+                                poster={heroBgImage || undefined}
                                 autoPlay
                                 loop
                                 muted
@@ -4392,15 +4449,14 @@ export default function App() {
                               />
                             );
                           })() : (
-                            <img 
-                              src={heroBgImage} 
-                              alt="Active Hero Background" 
-                              className="w-full h-full object-cover"
-                              referrerPolicy="no-referrer"
-                              onError={(e) => {
-                                e.currentTarget.src = "https://images.unsplash.com/photo-1540555700478-4be289fbecef?auto=format&fit=crop&w=1920&q=80";
-                              }}
-                            />
+                            heroBgImage ? (
+                              <img
+                                src={heroBgImage}
+                                alt="Active Hero Background"
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : null
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent flex items-end p-4 pointer-events-none">
                             <div>
@@ -4408,7 +4464,9 @@ export default function App() {
                               <p className="text-zinc-400 font-mono text-[9px] truncate max-w-xs">
                                 {heroBgVideo
                                   ? (heroBgVideo.startsWith('blob:') ? 'Uploaded Background Video File' : heroBgVideo)
-                                  : (heroBgImage.startsWith('data:') ? 'Custom Uploaded Base64 Image' : heroBgImage)}
+                                  : heroBgImage
+                                    ? (heroBgImage.startsWith('data:') ? 'Custom Uploaded Base64 Image' : heroBgImage)
+                                    : 'No image selected'}
                               </p>
                             </div>
                           </div>
@@ -4427,11 +4485,11 @@ export default function App() {
                           <button
                             type="button"
                             onClick={async () => {
-                              if (window.confirm('Reset the welcome hero banner back to the original default image?')) {
+                              if (window.confirm('Clear the welcome hero banner image and video?')) {
                                 await handleClearHeroVideo();
-                                setHeroBgImage(SAFARI_HERO_LODGE);
+                                setHeroBgImage('');
                                 localStorage.removeItem('safari_dynamic_hero_bg');
-                                triggerAdminStatus('🔄 Hero background restored to factory default!');
+                                triggerAdminStatus('🔄 Hero background cleared!');
                               }
                             }}
                             className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
@@ -4548,14 +4606,14 @@ export default function App() {
                                   }
                                 }}
                                 className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-700 focus:border-brass focus:outline-none font-mono text-xs"
-                                placeholder="https://images.unsplash.com/your-custom-image-url..."
+                                placeholder="https://..."
                               />
                               {heroBgImage && !heroBgImage.startsWith('data:') && (
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setHeroBgImage(SAFARI_HERO_LODGE);
-                                    localStorage.setItem('safari_dynamic_hero_bg', SAFARI_HERO_LODGE);
+                                    setHeroBgImage('');
+                                    localStorage.removeItem('safari_dynamic_hero_bg');
                                     triggerAdminStatus('🔄 Image URL cleared!');
                                   }}
                                   className="px-2.5 py-1 bg-zinc-850 hover:bg-zinc-800 text-zinc-350 hover:text-white rounded text-xs font-mono shrink-0 cursor-pointer"

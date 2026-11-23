@@ -27,19 +27,22 @@ jobs:
       - name: Type check
         run: npm run lint
 
-      - name: Build production bundle
-        run: npm run build
+      - name: Build production bundle for public_html
+        run: npx vite build --base=./
 
       - name: Verify build output
         run: |
           test -f dist/index.html
+          test -f dist/.htaccess
+          test -d dist/assets
+          grep -q "./assets/" dist/index.html
           ls -la dist
 
       - name: Upload public_html website artifact
         uses: actions/upload-artifact@v4
         with:
           name: public_html-website
-          path: dist
+          path: dist/
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30

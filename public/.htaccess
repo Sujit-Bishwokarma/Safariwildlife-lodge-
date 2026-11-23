@@ -4,16 +4,21 @@
 # Caching headers, and Single Page Application (SPA) Fallbacks.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-# 1. SPA Route Fallback
-# Ensures that index.html is served if a user directly enters or reloads 
-# nested subpaths (if applicable).
+# 1. Ensure proper MIME types for ES modules & styles on shared cPanel hosting
+<IfModule mod_mime.c>
+  AddType text/javascript .js .mjs
+  AddType text/css .css
+  AddType image/svg+xml .svg
+</IfModule>
+
+# 2. SPA Route Fallback (works in root public_html/ and subdirectories)
 <IfModule mod_rewrite.c>
   RewriteEngine On
-  RewriteBase /
   RewriteRule ^index\.html$ - [L]
+  RewriteRule ^assets/ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
-  RewriteRule . /index.html [L]
+  RewriteRule . index.html [L]
 </IfModule>
 
 # 2. Enable GZIP Production Compression
