@@ -273,8 +273,14 @@ const safeSetLocalStorage = (key: string, value: string) => {
 };
 
 export default function App() {
-  // Admin Token & Control Panel state
-  const [isAdmin, setIsAdmin] = useState(() => localStorage.getItem('safari_admin_token') !== 'locked');
+  // Admin Token & Control Panel state (hidden by default unless unlocked with ?safari=73)
+  const [isAdmin, setIsAdmin] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('safari') === '73') {
+      return true;
+    }
+    return sessionStorage.getItem('safari_cpanel_access') === '73';
+  });
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
 
   const buildThreeRooms = (sourceRooms?: Room[]): Room[] => {
@@ -495,7 +501,7 @@ export default function App() {
         localStorage.setItem('safari_dynamic_hero_video', result.url);
         localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
         markConfigDirty();
-        triggerAdminStatus('🎬 Hero background video uploaded to server & synced!');
+        triggerAdminStatus('🎬 Hero video uploaded! Click "Sync to Live" to publish.');
         return;
       }
 
@@ -858,12 +864,10 @@ export default function App() {
     }
   }, []);
 
-  const [autoSyncStatus, setAutoSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'offline'>('idle');
-  const configDirtyRef = React.useRef(false);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'unsynced' | 'syncing' | 'synced' | 'offline'>('idle');
   const serverConfigLoadedRef = React.useRef(false);
   const markConfigDirty = () => {
-    configDirtyRef.current = true;
-    setAutoSyncStatus('syncing');
+    setSyncStatus((prev) => (prev === 'syncing' ? prev : 'unsynced'));
   };
 
   // Fetch latest configuration from ./api.php on mount and keep localStorage backup
@@ -879,7 +883,7 @@ export default function App() {
       })
       .then((data) => {
         if (!active || !data || typeof data !== 'object') {
-          if (active) setAutoSyncStatus('offline');
+          if (active) setSyncStatus('offline');
           return;
         }
         serverConfigLoadedRef.current = true;
@@ -1000,11 +1004,11 @@ export default function App() {
           localStorage.setItem('safari_enquiry_gmail', cfg.gmailEnquiryTarget);
         }
 
-        setAutoSyncStatus('synced');
+        setSyncStatus('synced');
       })
       .catch(() => {
         if (active) {
-          setAutoSyncStatus('offline');
+          setSyncStatus('offline');
         }
       });
     return () => {
@@ -1012,92 +1016,65 @@ export default function App() {
     };
   }, []);
 
-  // Background POST full configuration state to ./api.php whenever cPanel makes an update
-  useEffect(() => {
-    if (!configDirtyRef.current) return;
+  // Explicitly sync current cPanel configuration to ./api.php (live site) only when clicked
+  const syncToLiveSite = async () => {
+    if (syncStatus === 'syncing') return;
+    setSyncStatus('syncing');
+    const sanitizeMediaField = (val: string) => (val.startsWith('blob:') ? '' : val);
+    const fullConfig = {
+      rooms,
+      galleryItems,
+      amenities,
+      testimonials,
+      heroBgImage: sanitizeMediaField(heroBgImage),
+      heroBgVideo: sanitizeMediaField(heroBgVideo),
+      updatesVideoUrl: sanitizeMediaField(updatesVideoUrl),
+      brandLogoImage: brandLogoImage === SAFARI_LODGE_LOGO ? '' : sanitizeMediaField(brandLogoImage),
+      ownerPhotoImage: sanitizeMediaField(ownerPhotoImage),
+      ownerName,
+      diningPhotos: diningPhotos.map(sanitizeMediaField),
+      saurahaPhotos: saurahaPhotos.map(sanitizeMediaField),
+      instagramUrl,
+      facebookUrl,
+      tiktokUrl,
+      whatsappPhone,
+      gmailEnquiryTarget
+    };
 
-    const timer = window.setTimeout(async () => {
-      configDirtyRef.current = false;
-      const fullConfig = {
-        rooms,
-        galleryItems,
-        amenities,
-        testimonials,
-        heroBgImage,
-        heroBgVideo: heroBgVideo.startsWith('blob:') ? '' : heroBgVideo,
-        updatesVideoUrl: updatesVideoUrl.startsWith('blob:') ? '' : updatesVideoUrl,
-        brandLogoImage: brandLogoImage === SAFARI_LODGE_LOGO ? '' : brandLogoImage,
-        ownerPhotoImage,
-        ownerName,
-        diningPhotos,
-        saurahaPhotos,
-        instagramUrl,
-        facebookUrl,
-        tiktokUrl,
-        whatsappPhone,
-        gmailEnquiryTarget
-      };
-
-      try {
-        const res = await fetch('./api.php', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(fullConfig)
-        });
-        const contentType = res.headers.get('content-type') || '';
-        if (!contentType.includes('application/json')) {
-          setAutoSyncStatus('offline');
-          return;
-        }
-        const data = await res.json();
-        if (res.ok && data && data.ok) {
-          setAutoSyncStatus('synced');
-          console.info('[Safari cPanel] Auto-Sync Active: Configuration saved to site_config.json');
-        } else {
-          setAutoSyncStatus('offline');
-          triggerAdminStatus(`⚠️ Server sync failed: ${data?.error || `HTTP ${res.status}`}`);
-        }
-      } catch {
-        setAutoSyncStatus('offline');
+    try {
+      const res = await fetch('./api.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fullConfig)
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setSyncStatus('offline');
+        triggerAdminStatus('⚠️ PHP server not detected — changes kept in this browser only.');
+        return;
       }
-    }, 150);
+      const data = await res.json();
+      if (res.ok && data && data.ok) {
+        setSyncStatus('synced');
+        triggerAdminStatus('✅ Changes synced to live site!');
+      } else {
+        setSyncStatus('unsynced');
+        triggerAdminStatus(`⚠️ Live sync failed: ${data?.error || `HTTP ${res.status}`}`);
+      }
+    } catch {
+      setSyncStatus('offline');
+      triggerAdminStatus('⚠️ Could not reach live server — changes kept in browser draft.');
+    }
+  };
 
-    return () => window.clearTimeout(timer);
-  }, [
-    rooms,
-    galleryItems,
-    amenities,
-    testimonials,
-    heroBgImage,
-    heroBgVideo,
-    updatesVideoUrl,
-    brandLogoImage,
-    ownerPhotoImage,
-    ownerName,
-    diningPhotos,
-    saurahaPhotos,
-    instagramUrl,
-    facebookUrl,
-    tiktokUrl,
-    whatsappPhone,
-    gmailEnquiryTarget
-  ]);
-
-  // Check URL parameter for admin access on load (visible by default unless explicitly locked)
+  // Check URL password (?safari=73) to show the cPanel button
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get('admin') === 'true') {
-      localStorage.setItem('safari_admin_token', 'true');
+    if (urlParams.get('safari') === '73') {
+      sessionStorage.setItem('safari_cpanel_access', '73');
       setIsAdmin(true);
-      setIsAdminPanelOpen(true);
-      // Clean query parameter from URL bar
-      const newUrl = window.location.pathname;
+      const newUrl = window.location.pathname + window.location.hash;
       window.history.replaceState(null, '', newUrl);
-    } else {
-      const savedToken = localStorage.getItem('safari_admin_token');
-      if (savedToken !== 'locked') {
-        setIsAdmin(true);
-      }
     }
   }, []);
 
@@ -1735,7 +1712,8 @@ export default function App() {
   };
 
   const lockConsole = () => {
-    localStorage.setItem('safari_admin_token', 'locked');
+    sessionStorage.removeItem('safari_cpanel_access');
+    localStorage.removeItem('safari_admin_token');
     setIsAdmin(false);
     setIsAdminPanelOpen(false);
   };
@@ -3438,7 +3416,7 @@ export default function App() {
             className="fixed inset-x-0 bottom-0 top-12 sm:top-24 bg-zinc-950 text-zinc-100 border-t border-brass/50 z-50 flex flex-col shadow-2xl overflow-hidden font-sans rounded-t-2xl max-w-7xl mx-auto"
           >
             {/* cPanel Header */}
-            <div className="bg-zinc-900 px-4 sm:px-6 py-3 flex items-center justify-between gap-4 border-b border-zinc-800 shrink-0 select-none">
+            <div className="bg-zinc-900 px-4 sm:px-6 py-3 flex items-center justify-between gap-2 sm:gap-4 border-b border-zinc-800 shrink-0 select-none">
               <div className="flex items-center gap-2.5 min-w-0">
                 <Database className="w-5 h-5 text-brass shrink-0" />
                 <div className="min-w-0">
@@ -3446,13 +3424,15 @@ export default function App() {
                     Safari Wildlife cPanel
                   </h3>
                   <p className="text-[9px] font-mono text-zinc-500">
-                    Sync Status:{' '}
-                    {autoSyncStatus === 'synced' ? (
-                      <span className="text-emerald-400 font-bold">● AUTO-SYNC ACTIVE</span>
-                    ) : autoSyncStatus === 'syncing' ? (
-                      <span className="text-amber-400 font-bold animate-pulse">● SYNCING TO SERVER...</span>
-                    ) : autoSyncStatus === 'offline' ? (
-                      <span className="text-zinc-400 font-bold">● LOCAL STORAGE FALLBACK</span>
+                    Live Status:{' '}
+                    {syncStatus === 'synced' ? (
+                      <span className="text-emerald-400 font-bold">● LIVE SITE SYNCED</span>
+                    ) : syncStatus === 'unsynced' ? (
+                      <span className="text-amber-400 font-bold">● UNSYNCED CHANGES (DRAFT)</span>
+                    ) : syncStatus === 'syncing' ? (
+                      <span className="text-amber-300 font-bold animate-pulse">● SYNCING TO LIVE SITE...</span>
+                    ) : syncStatus === 'offline' ? (
+                      <span className="text-zinc-400 font-bold">● LOCAL DRAFT (PHP OFFLINE)</span>
                     ) : (
                       <span className="text-zinc-400 font-bold">CONNECTING...</span>
                     )}
@@ -3468,6 +3448,20 @@ export default function App() {
               )}
 
               <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <button
+                  onClick={syncToLiveSite}
+                  disabled={syncStatus === 'syncing'}
+                  className={`px-2.5 sm:px-3 py-1 rounded text-[10px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 transition cursor-pointer border disabled:opacity-60 disabled:cursor-wait ${
+                    syncStatus === 'unsynced'
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-400/60 shadow-[0_0_12px_rgba(16,185,129,0.35)]'
+                      : 'bg-brass hover:bg-brass-light text-teal-dark border-brass/70'
+                  }`}
+                  title="Publish current cPanel changes to the live site"
+                >
+                  <Upload className={`w-3 h-3 ${syncStatus === 'syncing' ? 'animate-bounce' : ''}`} />
+                  <span className="hidden sm:inline">{syncStatus === 'syncing' ? 'Syncing...' : 'Sync to Live'}</span>
+                  <span className="sm:hidden">{syncStatus === 'syncing' ? 'Syncing...' : 'Sync Live'}</span>
+                </button>
                 <button
                   onClick={resetToFactoryDefaults}
                   className="px-2.5 py-1 bg-zinc-950 hover:bg-zinc-800 hover:text-brass text-zinc-300 border border-zinc-800/80 rounded text-[10px] font-mono flex items-center gap-1 transition cursor-pointer"
@@ -3495,6 +3489,12 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {adminStatusMsg && (
+              <div className="md:hidden bg-brass/10 border-b border-brass/30 text-brass text-[11px] px-4 py-1.5 font-mono text-center shrink-0">
+                {adminStatusMsg}
+              </div>
+            )}
 
             {/* Tab Nav */}
             <div className="bg-zinc-900/60 px-6 py-2 border-b border-zinc-800 flex gap-1 overflow-x-auto whitespace-nowrap scrollbar-none shrink-0">
