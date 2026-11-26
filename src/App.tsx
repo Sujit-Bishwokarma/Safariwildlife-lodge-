@@ -42,7 +42,6 @@ import { ROOMS, AMENITIES, GALLERY_ITEMS, TESTIMONIALS, SAFARI_LODGE_LOGO } from
 import { Room, BookingSubmission, GalleryItem, Testimonial, Amenity } from './types';
 import BookingModal from './components/BookingModal';
 import WhatsAppFloat from './components/WhatsAppFloat';
-import backupData from '../safari_lodge_database_backup_2026-06-10.json';
 
 const slideVariants = {
   enter: (dir: 'left' | 'right') => ({
@@ -238,9 +237,49 @@ const clearUpdatesVideoFromIDB = async (): Promise<void> => {
   });
 };
 
+const uploadFileToServer = async (file: File): Promise<string | null> => {
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+    const res = await fetch('./api.php?action=upload', {
+      method: 'POST',
+      body: formData
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return null;
+    }
+    const data = await res.json();
+    if (data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
+      return data.url.trim();
+    }
+  } catch {
+    // Fallback to browser storage when PHP backend is unavailable (e.g. local Vite dev)
+  }
+  return null;
+};
+
+const saveConfigToServer = async (patch: Record<string, unknown>): Promise<boolean> => {
+  try {
+    const res = await fetch('./api.php?action=save_config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return false;
+    }
+    const data = await res.json();
+    return Boolean(data && data.ok);
+  } catch {
+    return false;
+  }
+};
+
 export default function App() {
   // Admin Token & Control Panel state
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(() => localStorage.getItem('safari_admin_token') !== 'locked');
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
 
   const buildThreeRooms = (sourceRooms?: Room[]): Room[] => {
@@ -446,6 +485,25 @@ export default function App() {
     }
     setUploadingHeroVideo(true);
     try {
+      const serverUrl = await uploadFileToServer(file);
+      if (serverUrl) {
+        try {
+          await clearHeroVideoFromIDB();
+        } catch (err) {
+          console.error(err);
+        }
+        if (heroVideoBlobUrlRef.current) {
+          URL.revokeObjectURL(heroVideoBlobUrlRef.current);
+          heroVideoBlobUrlRef.current = null;
+        }
+        setHeroBgVideo(serverUrl);
+        localStorage.setItem('safari_dynamic_hero_video', serverUrl);
+        localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
+        await saveConfigToServer({ heroBgVideo: serverUrl });
+        triggerAdminStatus('🎬 Hero background video uploaded to server & active!');
+        return;
+      }
+
       await saveHeroVideoToIDB(file);
       if (heroVideoBlobUrlRef.current) {
         URL.revokeObjectURL(heroVideoBlobUrlRef.current);
@@ -477,6 +535,7 @@ export default function App() {
     setHeroBgVideo('');
     localStorage.removeItem('safari_dynamic_hero_video');
     localStorage.removeItem('safari_dynamic_hero_video_mode');
+    saveConfigToServer({ heroBgVideo: '' });
     triggerAdminStatus('🔄 Hero background switched back to image!');
   };
 
@@ -493,13 +552,20 @@ export default function App() {
     return { isYoutube: false, src: trimmed };
   };
 
-  const [updatesVideoUrl, setUpdatesVideoUrl] = useState<string>('');
+  const [updatesVideoUrl, setUpdatesVideoUrl] = useState<string>(() => {
+    const saved = localStorage.getItem('safari_dynamic_updates_video');
+    if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && !saved.startsWith('blob:')) {
+      return saved.trim();
+    }
+    return '';
+  });
   const [uploadingUpdatesVideo, setUploadingUpdatesVideo] = useState(false);
   const updatesVideoBlobUrlRef = React.useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    if (typeof window !== 'undefined' && 'indexedDB' in window) {
+    const savedUrl = localStorage.getItem('safari_dynamic_updates_video');
+    if (!savedUrl && typeof window !== 'undefined' && 'indexedDB' in window) {
       loadUpdatesVideoFromIDB()
         .then((blob) => {
           if (!active || !blob) return;
@@ -530,6 +596,24 @@ export default function App() {
     }
     setUploadingUpdatesVideo(true);
     try {
+      const serverUrl = await uploadFileToServer(file);
+      if (serverUrl) {
+        try {
+          await clearUpdatesVideoFromIDB();
+        } catch (err) {
+          console.error(err);
+        }
+        if (updatesVideoBlobUrlRef.current) {
+          URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+          updatesVideoBlobUrlRef.current = null;
+        }
+        setUpdatesVideoUrl(serverUrl);
+        localStorage.setItem('safari_dynamic_updates_video', serverUrl);
+        await saveConfigToServer({ updatesVideoUrl: serverUrl });
+        triggerAdminStatus('🎬 "Our Hotel Tour And Updates" video uploaded to server!');
+        return;
+      }
+
       await saveUpdatesVideoToIDB(file);
       if (updatesVideoBlobUrlRef.current) {
         URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
@@ -537,7 +621,8 @@ export default function App() {
       const objectUrl = URL.createObjectURL(file);
       updatesVideoBlobUrlRef.current = objectUrl;
       setUpdatesVideoUrl(objectUrl);
-      triggerAdminStatus('🎬 "Our New updates" video uploaded successfully!');
+      localStorage.removeItem('safari_dynamic_updates_video');
+      triggerAdminStatus('🎬 "Our Hotel Tour And Updates" video uploaded successfully!');
     } catch (err) {
       console.error('Failed to save updates video', err);
       triggerAdminStatus('⚠️ Failed to store video in browser storage.');
@@ -557,7 +642,9 @@ export default function App() {
       updatesVideoBlobUrlRef.current = null;
     }
     setUpdatesVideoUrl('');
-    triggerAdminStatus('🗑️ "Our New updates" video removed!');
+    localStorage.removeItem('safari_dynamic_updates_video');
+    saveConfigToServer({ updatesVideoUrl: '' });
+    triggerAdminStatus('🗑️ "Our Hotel Tour And Updates" video removed!');
   };
 
   const [brandLogoImage, setBrandLogoImage] = useState<string>(() => {
@@ -674,6 +761,7 @@ export default function App() {
     } catch (err) {
       console.error('Failed to persist Sauraha photos in IndexedDB', err);
     }
+    saveConfigToServer({ saurahaPhotos: nextPhotos });
   };
 
   const [instagramUrl, setInstagramUrl] = useState<string>(() => {
@@ -693,40 +781,8 @@ export default function App() {
     return localStorage.getItem('safari_enquiry_gmail') || 'safarilodgechitwan@gmail.com';
   });
 
-  // Auto-apply non-photo backup data on first load (excluding rooms and photos)
+  // Run one-time client migrations on mount
   useEffect(() => {
-    const backupApplied = localStorage.getItem('safari_applied_backup_2026-06-16');
-    if (!backupApplied && backupData && typeof backupData === 'object') {
-      try {
-        let applied = false;
-        if (Array.isArray((backupData as any).testimonials)) {
-          setTestimonials((backupData as any).testimonials);
-          localStorage.setItem('safari_dynamic_testimonials', JSON.stringify((backupData as any).testimonials));
-          applied = true;
-        }
-        if (Array.isArray((backupData as any).amenities)) {
-          const nextAmenities = ensureAirConditioningAmenity((backupData as any).amenities);
-          setAmenities(nextAmenities);
-          localStorage.setItem('safari_dynamic_amenities', JSON.stringify(nextAmenities));
-          applied = true;
-        }
-        if (Array.isArray((backupData as any).activeBookings)) {
-          setActiveBookings((backupData as any).activeBookings);
-          localStorage.setItem('safari_bookings', JSON.stringify((backupData as any).activeBookings));
-          applied = true;
-        }
-        if (Array.isArray((backupData as any).enquiries)) {
-          setEnquiries((backupData as any).enquiries);
-          localStorage.setItem('safari_enquiries', JSON.stringify((backupData as any).enquiries));
-          applied = true;
-        }
-        if (applied) {
-          localStorage.setItem('safari_applied_backup_2026-06-16', 'true');
-        }
-      } catch (err) {
-        console.error('Failed to auto-apply database backup', err);
-      }
-    }
 
     const migrated3Boxes = localStorage.getItem('safari_rooms_3boxes_v1');
     if (!migrated3Boxes) {
@@ -792,7 +848,130 @@ export default function App() {
     }
   }, []);
 
-  // Check URL parameter for admin access on load
+  // Load shared site_config.json from cPanel PHP backend when hosted
+  useEffect(() => {
+    let active = true;
+    fetch('./api.php?action=get_config', { cache: 'no-store' })
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (!active || !data || !data.ok || !data.config || typeof data.config !== 'object') return;
+        const cfg = data.config as Record<string, unknown>;
+
+        if (Array.isArray(cfg.rooms)) {
+          setRooms(cfg.rooms as Room[]);
+          localStorage.setItem('safari_dynamic_rooms', JSON.stringify(cfg.rooms));
+        }
+        if (Array.isArray(cfg.galleryItems)) {
+          setGalleryItems(cfg.galleryItems as GalleryItem[]);
+          localStorage.setItem('safari_dynamic_gallery', JSON.stringify(cfg.galleryItems));
+        }
+        if (Array.isArray(cfg.amenities)) {
+          const nextAmenities = ensureAirConditioningAmenity(cfg.amenities as Amenity[]);
+          setAmenities(nextAmenities);
+          localStorage.setItem('safari_dynamic_amenities', JSON.stringify(nextAmenities));
+        }
+        if (Array.isArray(cfg.testimonials)) {
+          setTestimonials(cfg.testimonials as Testimonial[]);
+          localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(cfg.testimonials));
+        }
+        if (typeof cfg.heroBgImage === 'string') {
+          setHeroBgImage(cfg.heroBgImage);
+          if (cfg.heroBgImage) {
+            localStorage.setItem('safari_dynamic_hero_bg', cfg.heroBgImage);
+          } else {
+            localStorage.removeItem('safari_dynamic_hero_bg');
+          }
+        }
+        if (typeof cfg.heroBgVideo === 'string' && (cfg.heroBgVideo.trim() !== '' || !heroVideoBlobUrlRef.current)) {
+          if (cfg.heroBgVideo.trim() !== '' && heroVideoBlobUrlRef.current) {
+            URL.revokeObjectURL(heroVideoBlobUrlRef.current);
+            heroVideoBlobUrlRef.current = null;
+          }
+          setHeroBgVideo(cfg.heroBgVideo);
+          if (cfg.heroBgVideo.trim() !== '') {
+            localStorage.setItem('safari_dynamic_hero_video', cfg.heroBgVideo);
+            localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
+          } else {
+            localStorage.removeItem('safari_dynamic_hero_video');
+          }
+        }
+        if (typeof cfg.updatesVideoUrl === 'string' && (cfg.updatesVideoUrl.trim() !== '' || !updatesVideoBlobUrlRef.current)) {
+          if (cfg.updatesVideoUrl.trim() !== '' && updatesVideoBlobUrlRef.current) {
+            URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+            updatesVideoBlobUrlRef.current = null;
+          }
+          setUpdatesVideoUrl(cfg.updatesVideoUrl);
+          if (cfg.updatesVideoUrl.trim() !== '') {
+            localStorage.setItem('safari_dynamic_updates_video', cfg.updatesVideoUrl);
+          } else {
+            localStorage.removeItem('safari_dynamic_updates_video');
+          }
+        }
+        if (typeof cfg.brandLogoImage === 'string' && cfg.brandLogoImage.trim() !== '') {
+          setBrandLogoImage(cfg.brandLogoImage);
+          localStorage.setItem('safari_dynamic_logo', cfg.brandLogoImage);
+        }
+        if (typeof cfg.ownerPhotoImage === 'string') {
+          setOwnerPhotoImage(cfg.ownerPhotoImage);
+          if (cfg.ownerPhotoImage) {
+            localStorage.setItem('safari_dynamic_owner_photo', cfg.ownerPhotoImage);
+          } else {
+            localStorage.removeItem('safari_dynamic_owner_photo');
+          }
+        }
+        if (typeof cfg.ownerName === 'string' && cfg.ownerName.trim() !== '') {
+          setOwnerName(cfg.ownerName);
+          localStorage.setItem('safari_dynamic_owner_name', cfg.ownerName);
+        }
+        if (Array.isArray(cfg.diningPhotos) && cfg.diningPhotos.length === 3) {
+          const nextDining = cfg.diningPhotos.map((p) => (typeof p === 'string' ? p : ''));
+          setDiningPhotos(nextDining);
+          localStorage.setItem('safari_dynamic_dining_photos', JSON.stringify(nextDining));
+        }
+        if (Array.isArray(cfg.saurahaPhotos)) {
+          const nextSauraha = cfg.saurahaPhotos.filter((p): p is string => typeof p === 'string' && p.trim() !== '');
+          setSaurahaPhotos(nextSauraha);
+          setSaurahaPhotoIndex((prev) => (nextSauraha.length === 0 ? 0 : Math.min(prev, nextSauraha.length - 1)));
+          try {
+            localStorage.setItem('safari_dynamic_sauraha_photos', JSON.stringify(nextSauraha));
+          } catch {
+            // ignore storage quota errors
+          }
+        }
+        if (typeof cfg.instagramUrl === 'string' && cfg.instagramUrl.trim() !== '') {
+          setInstagramUrl(cfg.instagramUrl);
+          localStorage.setItem('safari_social_instagram', cfg.instagramUrl);
+        }
+        if (typeof cfg.facebookUrl === 'string' && cfg.facebookUrl.trim() !== '') {
+          setFacebookUrl(cfg.facebookUrl);
+          localStorage.setItem('safari_social_facebook', cfg.facebookUrl);
+        }
+        if (typeof cfg.tiktokUrl === 'string' && cfg.tiktokUrl.trim() !== '') {
+          setTiktokUrl(cfg.tiktokUrl);
+          localStorage.setItem('safari_social_tiktok', cfg.tiktokUrl);
+        }
+        if (typeof cfg.whatsappPhone === 'string' && cfg.whatsappPhone.trim() !== '') {
+          setWhatsappPhone(cfg.whatsappPhone);
+          localStorage.setItem('safari_social_whatsapp', cfg.whatsappPhone);
+        }
+        if (typeof cfg.gmailEnquiryTarget === 'string' && cfg.gmailEnquiryTarget.trim() !== '') {
+          setGmailEnquiryTarget(cfg.gmailEnquiryTarget);
+          localStorage.setItem('safari_enquiry_gmail', cfg.gmailEnquiryTarget);
+        }
+      })
+      .catch(() => {
+        // Ignore when running without PHP backend
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Check URL parameter for admin access on load (visible by default unless explicitly locked)
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
     if (urlParams.get('admin') === 'true') {
@@ -804,7 +983,7 @@ export default function App() {
       window.history.replaceState(null, '', newUrl);
     } else {
       const savedToken = localStorage.getItem('safari_admin_token');
-      if (savedToken === 'true') {
+      if (savedToken !== 'locked') {
         setIsAdmin(true);
       }
     }
@@ -948,9 +1127,17 @@ export default function App() {
     }, 4500);
   };
 
-  // Native client-side file-manager image processors with auto-canvas compression (to avoid localStorage Quota Exceeded errors)
-  const processAndSetImage = (file: File, onDone: (base64Url: string) => void) => {
+  // Native client-side file-manager image processors with server upload first and auto-canvas compression fallback
+  const processAndSetImage = async (file: File, onDone: (base64Url: string) => void) => {
     setCompressingImage(true);
+    const serverUrl = await uploadFileToServer(file);
+    if (serverUrl) {
+      onDone(serverUrl);
+      triggerAdminStatus('⚡ Photo uploaded to server successfully!');
+      setCompressingImage(false);
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = (e) => {
       const img = new Image();
@@ -1053,10 +1240,12 @@ export default function App() {
     }
     setCompressingImage(true);
     try {
-      const compressed = await Promise.all(files.map(compressImageToBase64));
-      const next = [...saurahaPhotos, ...compressed];
+      const processed = await Promise.all(
+        files.map(async (file) => (await uploadFileToServer(file)) || (await compressImageToBase64(file)))
+      );
+      const next = [...saurahaPhotos, ...processed];
       await persistSaurahaPhotos(next);
-      triggerAdminStatus(`⚡ Added ${compressed.length} photo${compressed.length > 1 ? 's' : ''} to Discover Sauraha!`);
+      triggerAdminStatus(`⚡ Added ${processed.length} photo${processed.length > 1 ? 's' : ''} to Discover Sauraha!`);
     } catch (err) {
       console.error(err);
       triggerAdminStatus('⚠️ Some selected images could not be processed.');
@@ -1089,6 +1278,7 @@ export default function App() {
     } catch (err) {
       console.error(err);
     }
+    saveConfigToServer({ saurahaPhotos: DEFAULT_SAURAHA_PHOTOS });
     triggerAdminStatus('🔄 Discover Sauraha photos restored to defaults!');
   };
 
@@ -1149,6 +1339,7 @@ export default function App() {
 
     setRooms(updatedRooms);
     localStorage.setItem('safari_dynamic_rooms', JSON.stringify(updatedRooms));
+    saveConfigToServer({ rooms: updatedRooms });
     setEditingRoomId(null);
   };
 
@@ -1156,6 +1347,7 @@ export default function App() {
     const updatedRooms = rooms.filter(r => r.id !== id);
     setRooms(updatedRooms);
     localStorage.setItem('safari_dynamic_rooms', JSON.stringify(updatedRooms));
+    saveConfigToServer({ rooms: updatedRooms });
     triggerAdminStatus('🗑️ Suite removed from database!');
     if (selectedRoomForBooking?.id === id) {
       setSelectedRoomForBooking(null);
@@ -1201,6 +1393,7 @@ export default function App() {
 
     setGalleryItems(updated);
     localStorage.setItem('safari_dynamic_gallery', JSON.stringify(updated));
+    saveConfigToServer({ galleryItems: updated });
     setEditingGalleryId(null);
   };
 
@@ -1208,6 +1401,7 @@ export default function App() {
     const updated = galleryItems.filter(item => item.id !== id);
     setGalleryItems(updated);
     localStorage.setItem('safari_dynamic_gallery', JSON.stringify(updated));
+    saveConfigToServer({ galleryItems: updated });
     triggerAdminStatus('🗑️ Gallery item deleted!');
     if (galleryIndex >= updated.length) {
       setGalleryIndex(0);
@@ -1257,6 +1451,7 @@ export default function App() {
 
     setAmenities(updated);
     localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
+    saveConfigToServer({ amenities: updated });
     setEditingAmenityId(null);
   };
 
@@ -1264,6 +1459,7 @@ export default function App() {
     const updated = amenities.filter(item => item.id !== id);
     setAmenities(updated);
     localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
+    saveConfigToServer({ amenities: updated });
     triggerAdminStatus('🗑️ Amenity deleted!');
   };
 
@@ -1314,6 +1510,7 @@ export default function App() {
 
     setTestimonials(updated);
     localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(updated));
+    saveConfigToServer({ testimonials: updated });
     setEditingTestimonialId(null);
   };
 
@@ -1321,6 +1518,7 @@ export default function App() {
     const updated = testimonials.filter(item => item.id !== id);
     setTestimonials(updated);
     localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(updated));
+    saveConfigToServer({ testimonials: updated });
     triggerAdminStatus('🗑️ Guest Review removed!');
   };
 
@@ -1369,6 +1567,16 @@ export default function App() {
       setDiningPhotos(DEFAULT_DINING_PHOTOS);
       setSaurahaPhotos(DEFAULT_SAURAHA_PHOTOS);
       clearSaurahaPhotosFromIDB().catch(err => console.error(err));
+      saveConfigToServer({
+        rooms: ROOMS,
+        galleryItems: GALLERY_ITEMS,
+        testimonials: TESTIMONIALS,
+        amenities: AMENITIES,
+        heroBgImage: '',
+        ownerPhotoImage: '',
+        diningPhotos: DEFAULT_DINING_PHOTOS,
+        saurahaPhotos: DEFAULT_SAURAHA_PHOTOS
+      });
       setEditingRoomId(null);
       setEditingGalleryId(null);
       setEditingTestimonialId(null);
@@ -1410,20 +1618,24 @@ export default function App() {
         const parsed = JSON.parse(event.target?.result as string);
         if (parsed && typeof parsed === 'object') {
           let hasUpdated = false;
+          const serverPatch: Record<string, unknown> = {};
 
           if (Array.isArray(parsed.rooms)) {
             setRooms(parsed.rooms);
             localStorage.setItem('safari_dynamic_rooms', JSON.stringify(parsed.rooms));
+            serverPatch.rooms = parsed.rooms;
             hasUpdated = true;
           }
           if (Array.isArray(parsed.galleryItems)) {
             setGalleryItems(parsed.galleryItems);
             localStorage.setItem('safari_dynamic_gallery', JSON.stringify(parsed.galleryItems));
+            serverPatch.galleryItems = parsed.galleryItems;
             hasUpdated = true;
           }
           if (Array.isArray(parsed.testimonials)) {
             setTestimonials(parsed.testimonials);
             localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(parsed.testimonials));
+            serverPatch.testimonials = parsed.testimonials;
             hasUpdated = true;
           }
           if (Array.isArray(parsed.activeBookings)) {
@@ -1439,10 +1651,14 @@ export default function App() {
           if (Array.isArray(parsed.amenities)) {
             setAmenities(parsed.amenities);
             localStorage.setItem('safari_dynamic_amenities', JSON.stringify(parsed.amenities));
+            serverPatch.amenities = parsed.amenities;
             hasUpdated = true;
           }
 
           if (hasUpdated) {
+            if (Object.keys(serverPatch).length > 0) {
+              saveConfigToServer(serverPatch);
+            }
             triggerAdminStatus('📥 Lodge database successfully bulk restored!');
           } else {
             triggerAdminStatus('⚠️ File parsed but no recognized arrays (rooms, galleryItems, etc.) found.');
@@ -1460,7 +1676,7 @@ export default function App() {
   };
 
   const lockConsole = () => {
-    localStorage.removeItem('safari_admin_token');
+    localStorage.setItem('safari_admin_token', 'locked');
     setIsAdmin(false);
     setIsAdminPanelOpen(false);
   };
@@ -3962,6 +4178,7 @@ export default function App() {
                                         );
                                         setAmenities(updated);
                                         localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
+                                        saveConfigToServer({ amenities: updated });
                                         triggerAdminStatus(`✅ Logo updated for ${amen.name}!`);
                                       });
                                     }
@@ -3977,6 +4194,7 @@ export default function App() {
                                     );
                                     setAmenities(updated);
                                     localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
+                                    saveConfigToServer({ amenities: updated });
                                     triggerAdminStatus(`🗑️ Logo cleared for ${amen.name}!`);
                                   }}
                                   className="px-2 py-1 bg-zinc-900 hover:bg-zinc-800 text-red-400 hover:text-red-300 rounded border border-zinc-800 font-mono text-[10px] uppercase font-bold cursor-pointer transition"
@@ -4048,6 +4266,7 @@ export default function App() {
                                 if (window.confirm('Reset the brand logo back to the original circular crest logo?')) {
                                   setBrandLogoImage(SAFARI_LODGE_LOGO);
                                   localStorage.removeItem('safari_dynamic_logo');
+                                  saveConfigToServer({ brandLogoImage: '' });
                                   triggerAdminStatus('🔄 Brand logo restored to original crest!');
                                 }
                               }}
@@ -4073,6 +4292,7 @@ export default function App() {
                                   processAndSetImage(file, (base64) => {
                                     setBrandLogoImage(base64);
                                     localStorage.setItem('safari_dynamic_logo', base64);
+                                    saveConfigToServer({ brandLogoImage: base64 });
                                     triggerAdminStatus('🎉 Brand logo successfully updated!');
                                   });
                                 }
@@ -4118,6 +4338,7 @@ export default function App() {
                               onChange={(e) => {
                                 setOwnerName(e.target.value);
                                 localStorage.setItem('safari_dynamic_owner_name', e.target.value);
+                                saveConfigToServer({ ownerName: e.target.value });
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="Enter hotel owner name"
@@ -4129,6 +4350,7 @@ export default function App() {
                               localStorage.removeItem('safari_dynamic_owner_photo');
                               setOwnerName(DEFAULT_OWNER_NAME);
                               localStorage.removeItem('safari_dynamic_owner_name');
+                              saveConfigToServer({ ownerPhotoImage: '', ownerName: DEFAULT_OWNER_NAME });
                               triggerAdminStatus('🔄 Owner photo cleared and name restored to default!');
                             }}
                             className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
@@ -4149,6 +4371,7 @@ export default function App() {
                                   processAndSetImage(file, (base64) => {
                                     setOwnerPhotoImage(base64);
                                     localStorage.setItem('safari_dynamic_owner_photo', base64);
+                                    saveConfigToServer({ ownerPhotoImage: base64 });
                                     triggerAdminStatus('🎉 Owner photo updated!');
                                   });
                                 }
@@ -4178,6 +4401,7 @@ export default function App() {
                           onClick={() => {
                             setDiningPhotos(DEFAULT_DINING_PHOTOS);
                             localStorage.removeItem('safari_dynamic_dining_photos');
+                            saveConfigToServer({ diningPhotos: DEFAULT_DINING_PHOTOS });
                             triggerAdminStatus('🔄 Dining area photos restored to defaults!');
                           }}
                           className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
@@ -4216,6 +4440,7 @@ export default function App() {
                                         const next = [...prev];
                                         next[dIdx] = base64;
                                         localStorage.setItem('safari_dynamic_dining_photos', JSON.stringify(next));
+                                        saveConfigToServer({ diningPhotos: next });
                                         return next;
                                       });
                                     });
@@ -4394,6 +4619,7 @@ export default function App() {
                             onChange={(e) => {
                               setGmailEnquiryTarget(e.target.value);
                               localStorage.setItem('safari_enquiry_gmail', e.target.value);
+                              saveConfigToServer({ gmailEnquiryTarget: e.target.value });
                             }}
                             className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                             placeholder="e.g. safarilodgechitwan@gmail.com"
@@ -4489,6 +4715,7 @@ export default function App() {
                                 await handleClearHeroVideo();
                                 setHeroBgImage('');
                                 localStorage.removeItem('safari_dynamic_hero_bg');
+                                saveConfigToServer({ heroBgImage: '', heroBgVideo: '' });
                                 triggerAdminStatus('🔄 Hero background cleared!');
                               }
                             }}
@@ -4550,9 +4777,11 @@ export default function App() {
                                   if (val.trim()) {
                                     localStorage.setItem('safari_dynamic_hero_video', val.trim());
                                     localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
+                                    saveConfigToServer({ heroBgVideo: val.trim() });
                                   } else {
                                     localStorage.removeItem('safari_dynamic_hero_video');
                                     localStorage.removeItem('safari_dynamic_hero_video_mode');
+                                    saveConfigToServer({ heroBgVideo: '' });
                                   }
                                 }}
                                 className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-700 focus:border-brass focus:outline-none font-mono text-xs"
@@ -4577,6 +4806,7 @@ export default function App() {
                                   processAndSetImage(file, (base64) => {
                                     setHeroBgImage(base64);
                                     localStorage.setItem('safari_dynamic_hero_bg', base64);
+                                    saveConfigToServer({ heroBgImage: base64 });
                                     triggerAdminStatus('🎉 Hero background image updated from computer!');
                                   });
                                 }
@@ -4603,6 +4833,7 @@ export default function App() {
                                   if (val) {
                                     setHeroBgImage(val);
                                     localStorage.setItem('safari_dynamic_hero_bg', val);
+                                    saveConfigToServer({ heroBgImage: val });
                                   }
                                 }}
                                 className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-700 focus:border-brass focus:outline-none font-mono text-xs"
@@ -4614,6 +4845,7 @@ export default function App() {
                                   onClick={() => {
                                     setHeroBgImage('');
                                     localStorage.removeItem('safari_dynamic_hero_bg');
+                                    saveConfigToServer({ heroBgImage: '' });
                                     triggerAdminStatus('🔄 Image URL cleared!');
                                   }}
                                   className="px-2.5 py-1 bg-zinc-850 hover:bg-zinc-800 text-zinc-350 hover:text-white rounded text-xs font-mono shrink-0 cursor-pointer"
@@ -4647,6 +4879,7 @@ export default function App() {
                               onChange={(e) => {
                                 setInstagramUrl(e.target.value);
                                 localStorage.setItem('safari_social_instagram', e.target.value);
+                                saveConfigToServer({ instagramUrl: e.target.value });
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://instagram.com/yourlodgename"
@@ -4661,6 +4894,7 @@ export default function App() {
                               onChange={(e) => {
                                 setFacebookUrl(e.target.value);
                                 localStorage.setItem('safari_social_facebook', e.target.value);
+                                saveConfigToServer({ facebookUrl: e.target.value });
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://facebook.com/yourlodgename"
@@ -4675,6 +4909,7 @@ export default function App() {
                               onChange={(e) => {
                                 setTiktokUrl(e.target.value);
                                 localStorage.setItem('safari_social_tiktok', e.target.value);
+                                saveConfigToServer({ tiktokUrl: e.target.value });
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://tiktok.com/@yourlodgename"
@@ -4689,6 +4924,7 @@ export default function App() {
                               onChange={(e) => {
                                 setWhatsappPhone(e.target.value);
                                 localStorage.setItem('safari_social_whatsapp', e.target.value);
+                                saveConfigToServer({ whatsappPhone: e.target.value });
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. 9779700863273"
@@ -4708,6 +4944,12 @@ export default function App() {
                               localStorage.removeItem('safari_social_facebook');
                               localStorage.removeItem('safari_social_tiktok');
                               localStorage.removeItem('safari_social_whatsapp');
+                              saveConfigToServer({
+                                instagramUrl: 'https://instagram.com',
+                                facebookUrl: 'https://facebook.com',
+                                tiktokUrl: 'https://tiktok.com',
+                                whatsappPhone: '9779700863273'
+                              });
                               triggerAdminStatus('🔄 Social coordinates reset to defaults!');
                             }}
                             className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-750 text-zinc-400 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"

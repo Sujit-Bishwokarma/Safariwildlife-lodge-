@@ -30,11 +30,16 @@ jobs:
       - name: Build production bundle for public_html
         run: npx vite build --base=./
 
-      - name: Verify build output
+      - name: Clean temporary attachments and verify build output
         run: |
+          rm -rf dist/assets/aistudio
           test -f dist/index.html
+          test -f dist/api.php
+          test -f dist/site_config.json
           test -f dist/.htaccess
+          test -f dist/robots.txt
           test -d dist/assets
+          test -d dist/uploads
           grep -q "./assets/" dist/index.html
           ls -la dist
 

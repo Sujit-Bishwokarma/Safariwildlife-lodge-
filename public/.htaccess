@@ -1,55 +1,58 @@
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-# Apache Server Configuration for Bisup / cPanel Web Hosting
-# Matches standard optimized cPanel setups with Gzip Compression, 
-# Caching headers, and Single Page Application (SPA) Fallbacks.
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Apache / LiteSpeed configuration for cPanel hosting (performance, security & SEO)
 
-# 1. Ensure proper MIME types for ES modules & styles on shared cPanel hosting
+Options -Indexes
+DirectoryIndex index.html
+
 <IfModule mod_mime.c>
   AddType text/javascript .js .mjs
   AddType text/css .css
   AddType image/svg+xml .svg
+  AddType image/webp .webp
+  AddType video/mp4 .mp4
+  AddType video/webm .webm
 </IfModule>
 
-# 2. SPA Route Fallback (works in root public_html/ and subdirectories)
+<IfModule mod_headers.c>
+  Header always set X-Content-Type-Options "nosniff"
+  Header always set X-Frame-Options "SAMEORIGIN"
+  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+  <FilesMatch "^(index\.html|site_config\.json|api\.php)$">
+    Header set Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+  </FilesMatch>
+</IfModule>
+
 <IfModule mod_rewrite.c>
   RewriteEngine On
+  RewriteRule ^robots\.txt$ api.php?action=robots [L,QSA]
+  RewriteRule ^sitemap\.xml$ api.php?action=sitemap [L,QSA]
   RewriteRule ^index\.html$ - [L]
+  RewriteRule ^api\.php$ - [L]
+  RewriteRule ^site_config\.json$ - [L]
   RewriteRule ^assets/ - [L]
+  RewriteRule ^uploads/ - [L]
+  RewriteRule \.(js|mjs|css|jpg|jpeg|png|gif|webp|svg|ico|woff2?|ttf|json|mp4|webm|mov|m4v|ogg)$ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
   RewriteRule . index.html [L]
 </IfModule>
 
-# 2. Enable GZIP Production Compression
-# Compress text, html, javascript, css, xml, and fonts to ensure blazing-fast loads.
 <IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE text/plain
-  AddOutputFilterByType DEFLATE text/html
-  AddOutputFilterByType DEFLATE text/xml
-  AddOutputFilterByType DEFLATE text/css
-  AddOutputFilterByType DEFLATE application/xml
-  AddOutputFilterByType DEFLATE application/xhtml+xml
-  AddOutputFilterByType DEFLATE application/rss+xml
-  AddOutputFilterByType DEFLATE application/javascript
-  AddOutputFilterByType DEFLATE application/x-javascript
-  AddOutputFilterByType DEFLATE font/ttf
-  AddOutputFilterByType DEFLATE font/opentype
-  AddOutputFilterByType DEFLATE image/svg+xml
+  AddOutputFilterByType DEFLATE text/plain text/html text/xml text/css application/xml application/xhtml+xml application/rss+xml application/javascript application/x-javascript application/json font/ttf font/opentype image/svg+xml
 </IfModule>
 
-# 3. Leverage Browser Caching (Expires Headers)
-# Keeps static assets (images, fonts, scripts) in the user's browser, 
-# saving bandwidth on cPanel hosting.
 <IfModule mod_expires.c>
   ExpiresActive On
-  ExpiresDefault "access plus 1 month"
+  ExpiresByType text/html "access plus 0 seconds"
+  ExpiresByType application/json "access plus 0 seconds"
   ExpiresByType image/jpg "access plus 1 year"
   ExpiresByType image/jpeg "access plus 1 year"
   ExpiresByType image/gif "access plus 1 year"
   ExpiresByType image/png "access plus 1 year"
   ExpiresByType image/webp "access plus 1 year"
   ExpiresByType image/svg+xml "access plus 1 year"
-  ExpiresByType text/css "access plus 1 month"
-  ExpiresByType application/javascript "access plus 1 month"
+  ExpiresByType video/mp4 "access plus 1 month"
+  ExpiresByType video/webm "access plus 1 month"
+  ExpiresByType text/css "access plus 1 year"
+  ExpiresByType application/javascript "access plus 1 year"
 </IfModule>
