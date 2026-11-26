@@ -1,8 +1,13 @@
 import React from 'react';
 import { motion } from 'motion/react';
 
-export default function WhatsAppFloat() {
-  const hotelPhone = localStorage.getItem('safari_social_whatsapp') || '9779700863273'; // Ratnanagar 970-0863273 mapped to Nepal country code
+interface WhatsAppFloatProps {
+  phone?: string;
+}
+
+export default function WhatsAppFloat({ phone }: WhatsAppFloatProps) {
+  const rawPhone = phone || localStorage.getItem('safari_social_whatsapp') || '9779700863273';
+  const hotelPhone = rawPhone.replace(/\D/g, '') || '9779700863273';
   const defaultMessage = 'Namaste! I would like to inquire about room availability, packages, and safari booking details.';
 
   const handleRedirect = () => {

@@ -27,7 +27,6 @@ import {
   Trash2,
   Plus,
   Edit3,
-  Download,
   Upload,
   Unlock,
   Settings,
@@ -237,7 +236,13 @@ const clearUpdatesVideoFromIDB = async (): Promise<void> => {
   });
 };
 
-const uploadFileToServer = async (file: File): Promise<string | null> => {
+interface UploadResult {
+  url: string | null;
+  serverError?: string;
+  offline?: boolean;
+}
+
+const uploadFileToServer = async (file: File): Promise<UploadResult> => {
   try {
     const formData = new FormData();
     formData.append('file', file);
@@ -246,34 +251,24 @@ const uploadFileToServer = async (file: File): Promise<string | null> => {
       body: formData
     });
     const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      return null;
+    if (!contentType.includes('application/json')) {
+      return { url: null, offline: true };
     }
     const data = await res.json();
-    if (data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
-      return data.url.trim();
+    if (res.ok && data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
+      return { url: data.url.trim() };
     }
+    return { url: null, serverError: data?.error || `Server upload failed (HTTP ${res.status})` };
   } catch {
-    // Fallback to browser storage when PHP backend is unavailable (e.g. local Vite dev)
+    return { url: null, offline: true };
   }
-  return null;
 };
 
-const saveConfigToServer = async (patch: Record<string, unknown>): Promise<boolean> => {
+const safeSetLocalStorage = (key: string, value: string) => {
   try {
-    const res = await fetch('./api.php?action=save_config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch)
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      return false;
-    }
-    const data = await res.json();
-    return Boolean(data && data.ok);
+    localStorage.setItem(key, value);
   } catch {
-    return false;
+    // Ignore browser quota limits when storing full-resolution fallback data locally
   }
 };
 
@@ -457,7 +452,7 @@ export default function App() {
     if ((mode === 'upload' || !savedUrl) && typeof window !== 'undefined' && 'indexedDB' in window) {
       loadHeroVideoFromIDB()
         .then((blob) => {
-          if (!active || !blob) return;
+          if (!active || !blob || serverConfigLoadedRef.current) return;
           if (heroVideoBlobUrlRef.current) {
             URL.revokeObjectURL(heroVideoBlobUrlRef.current);
           }
@@ -485,8 +480,8 @@ export default function App() {
     }
     setUploadingHeroVideo(true);
     try {
-      const serverUrl = await uploadFileToServer(file);
-      if (serverUrl) {
+      const result = await uploadFileToServer(file);
+      if (result.url) {
         try {
           await clearHeroVideoFromIDB();
         } catch (err) {
@@ -496,11 +491,16 @@ export default function App() {
           URL.revokeObjectURL(heroVideoBlobUrlRef.current);
           heroVideoBlobUrlRef.current = null;
         }
-        setHeroBgVideo(serverUrl);
-        localStorage.setItem('safari_dynamic_hero_video', serverUrl);
+        setHeroBgVideo(result.url);
+        localStorage.setItem('safari_dynamic_hero_video', result.url);
         localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
-        await saveConfigToServer({ heroBgVideo: serverUrl });
-        triggerAdminStatus('🎬 Hero background video uploaded to server & active!');
+        markConfigDirty();
+        triggerAdminStatus('🎬 Hero background video uploaded to server & synced!');
+        return;
+      }
+
+      if (result.serverError) {
+        triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}. Use a smaller file or paste a video URL.`);
         return;
       }
 
@@ -513,7 +513,7 @@ export default function App() {
       setHeroBgVideo(objectUrl);
       localStorage.removeItem('safari_dynamic_hero_video');
       localStorage.setItem('safari_dynamic_hero_video_mode', 'upload');
-      triggerAdminStatus('🎬 Hero background video uploaded & active!');
+      triggerAdminStatus('🎬 Preview video saved in this browser only (PHP backend offline).');
     } catch (err) {
       console.error('Failed to save hero video', err);
       triggerAdminStatus('⚠️ Failed to store video in browser storage.');
@@ -535,7 +535,7 @@ export default function App() {
     setHeroBgVideo('');
     localStorage.removeItem('safari_dynamic_hero_video');
     localStorage.removeItem('safari_dynamic_hero_video_mode');
-    saveConfigToServer({ heroBgVideo: '' });
+    markConfigDirty();
     triggerAdminStatus('🔄 Hero background switched back to image!');
   };
 
@@ -568,7 +568,7 @@ export default function App() {
     if (!savedUrl && typeof window !== 'undefined' && 'indexedDB' in window) {
       loadUpdatesVideoFromIDB()
         .then((blob) => {
-          if (!active || !blob) return;
+          if (!active || !blob || serverConfigLoadedRef.current) return;
           if (updatesVideoBlobUrlRef.current) {
             URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
           }
@@ -596,8 +596,8 @@ export default function App() {
     }
     setUploadingUpdatesVideo(true);
     try {
-      const serverUrl = await uploadFileToServer(file);
-      if (serverUrl) {
+      const result = await uploadFileToServer(file);
+      if (result.url) {
         try {
           await clearUpdatesVideoFromIDB();
         } catch (err) {
@@ -607,10 +607,15 @@ export default function App() {
           URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
           updatesVideoBlobUrlRef.current = null;
         }
-        setUpdatesVideoUrl(serverUrl);
-        localStorage.setItem('safari_dynamic_updates_video', serverUrl);
-        await saveConfigToServer({ updatesVideoUrl: serverUrl });
+        setUpdatesVideoUrl(result.url);
+        localStorage.setItem('safari_dynamic_updates_video', result.url);
+        markConfigDirty();
         triggerAdminStatus('🎬 "Our Hotel Tour And Updates" video uploaded to server!');
+        return;
+      }
+
+      if (result.serverError) {
+        triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}. Use a smaller file or paste a video URL.`);
         return;
       }
 
@@ -622,7 +627,7 @@ export default function App() {
       updatesVideoBlobUrlRef.current = objectUrl;
       setUpdatesVideoUrl(objectUrl);
       localStorage.removeItem('safari_dynamic_updates_video');
-      triggerAdminStatus('🎬 "Our Hotel Tour And Updates" video uploaded successfully!');
+      triggerAdminStatus('🎬 Tour video saved in this browser only (PHP backend offline).');
     } catch (err) {
       console.error('Failed to save updates video', err);
       triggerAdminStatus('⚠️ Failed to store video in browser storage.');
@@ -643,7 +648,7 @@ export default function App() {
     }
     setUpdatesVideoUrl('');
     localStorage.removeItem('safari_dynamic_updates_video');
-    saveConfigToServer({ updatesVideoUrl: '' });
+    markConfigDirty();
     triggerAdminStatus('🗑️ "Our Hotel Tour And Updates" video removed!');
   };
 
@@ -737,7 +742,7 @@ export default function App() {
     ) {
       loadSaurahaPhotosFromIDB()
         .then((stored) => {
-          if (!active || !stored) return;
+          if (!active || !stored || serverConfigLoadedRef.current) return;
           setSaurahaPhotos(stored);
           setSaurahaPhotoIndex((prev) => (stored.length === 0 ? 0 : Math.min(prev, stored.length - 1)));
         })
@@ -751,6 +756,7 @@ export default function App() {
   const persistSaurahaPhotos = async (nextPhotos: string[]) => {
     setSaurahaPhotos(nextPhotos);
     setSaurahaPhotoIndex((prev) => (nextPhotos.length === 0 ? 0 : Math.min(prev, nextPhotos.length - 1)));
+    markConfigDirty();
     try {
       localStorage.setItem('safari_dynamic_sauraha_photos', JSON.stringify(nextPhotos));
     } catch {
@@ -761,7 +767,6 @@ export default function App() {
     } catch (err) {
       console.error('Failed to persist Sauraha photos in IndexedDB', err);
     }
-    saveConfigToServer({ saurahaPhotos: nextPhotos });
   };
 
   const [instagramUrl, setInstagramUrl] = useState<string>(() => {
@@ -781,11 +786,10 @@ export default function App() {
     return localStorage.getItem('safari_enquiry_gmail') || 'safarilodgechitwan@gmail.com';
   });
 
-  // Run one-time client migrations on mount
+  // Run one-time client migrations on mount (never overwrite config already loaded from server)
   useEffect(() => {
-
     const migrated3Boxes = localStorage.getItem('safari_rooms_3boxes_v1');
-    if (!migrated3Boxes) {
+    if (!migrated3Boxes && !serverConfigLoadedRef.current) {
       let existingRooms: Room[] | undefined;
       try {
         const saved = localStorage.getItem('safari_dynamic_rooms');
@@ -804,36 +808,40 @@ export default function App() {
 
     const clearedAllPhotos = localStorage.getItem('safari_clear_all_photos_v1');
     if (!clearedAllPhotos) {
-      localStorage.removeItem('safari_dynamic_hero_bg');
-      localStorage.removeItem('safari_dynamic_owner_photo');
-      localStorage.removeItem('safari_dynamic_dining_photos');
-      localStorage.removeItem('safari_dynamic_sauraha_photos');
-      localStorage.removeItem('safari_dynamic_gallery');
-      setHeroBgImage('');
-      setOwnerPhotoImage('');
-      setDiningPhotos(['', '', '']);
-      setSaurahaPhotos([]);
-      setGalleryItems([]);
-      setRooms(prev => {
-        const stripped = prev.map(r => ({ ...r, imageUrl: '', secondaryImageUrl: '' }));
-        localStorage.setItem('safari_dynamic_rooms', JSON.stringify(stripped));
-        return stripped;
-      });
-      if (typeof window !== 'undefined' && 'indexedDB' in window) {
-        clearSaurahaPhotosFromIDB().catch((err) =>
-          console.error('Failed to clear cached Sauraha photos from IndexedDB', err)
-        );
+      if (!serverConfigLoadedRef.current) {
+        localStorage.removeItem('safari_dynamic_hero_bg');
+        localStorage.removeItem('safari_dynamic_owner_photo');
+        localStorage.removeItem('safari_dynamic_dining_photos');
+        localStorage.removeItem('safari_dynamic_sauraha_photos');
+        localStorage.removeItem('safari_dynamic_gallery');
+        setHeroBgImage('');
+        setOwnerPhotoImage('');
+        setDiningPhotos(['', '', '']);
+        setSaurahaPhotos([]);
+        setGalleryItems([]);
+        setRooms(prev => {
+          const stripped = prev.map(r => ({ ...r, imageUrl: '', secondaryImageUrl: '' }));
+          localStorage.setItem('safari_dynamic_rooms', JSON.stringify(stripped));
+          return stripped;
+        });
+        if (typeof window !== 'undefined' && 'indexedDB' in window) {
+          clearSaurahaPhotosFromIDB().catch((err) =>
+            console.error('Failed to clear cached Sauraha photos from IndexedDB', err)
+          );
+        }
       }
       localStorage.setItem('safari_clear_all_photos_v1', 'true');
     }
 
     const migratedAcAmenity = localStorage.getItem('safari_amenities_ac_v1');
     if (!migratedAcAmenity) {
-      setAmenities(prev => {
-        const nextAmenities = ensureAirConditioningAmenity(prev);
-        localStorage.setItem('safari_dynamic_amenities', JSON.stringify(nextAmenities));
-        return nextAmenities;
-      });
+      if (!serverConfigLoadedRef.current) {
+        setAmenities(prev => {
+          const nextAmenities = ensureAirConditioningAmenity(prev);
+          localStorage.setItem('safari_dynamic_amenities', JSON.stringify(nextAmenities));
+          return nextAmenities;
+        });
+      }
       localStorage.setItem('safari_amenities_ac_v1', 'true');
     }
   }, []);
@@ -842,68 +850,95 @@ export default function App() {
   useEffect(() => {
     const updatedLogoDone = localStorage.getItem('safari_logo_updated_20260606');
     if (!updatedLogoDone) {
-      localStorage.removeItem('safari_dynamic_logo');
-      setBrandLogoImage(SAFARI_LODGE_LOGO);
+      if (!serverConfigLoadedRef.current) {
+        localStorage.removeItem('safari_dynamic_logo');
+        setBrandLogoImage(SAFARI_LODGE_LOGO);
+      }
       localStorage.setItem('safari_logo_updated_20260606', 'true');
     }
   }, []);
 
-  // Load shared site_config.json from cPanel PHP backend when hosted
+  const [autoSyncStatus, setAutoSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'offline'>('idle');
+  const configDirtyRef = React.useRef(false);
+  const serverConfigLoadedRef = React.useRef(false);
+  const markConfigDirty = () => {
+    configDirtyRef.current = true;
+    setAutoSyncStatus('syncing');
+  };
+
+  // Fetch latest configuration from ./api.php on mount and keep localStorage backup
   useEffect(() => {
     let active = true;
-    fetch('./api.php?action=get_config', { cache: 'no-store' })
+    fetch('./api.php', { cache: 'no-store' })
       .then(async (res) => {
         const contentType = res.headers.get('content-type') || '';
-        if (!res.ok || !contentType.includes('application/json')) return null;
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         return res.json();
       })
       .then((data) => {
-        if (!active || !data || !data.ok || !data.config || typeof data.config !== 'object') return;
-        const cfg = data.config as Record<string, unknown>;
+        if (!active || !data || typeof data !== 'object') {
+          if (active) setAutoSyncStatus('offline');
+          return;
+        }
+        serverConfigLoadedRef.current = true;
+        const rawObj = data as Record<string, unknown>;
+        const cfg = (
+          'config' in rawObj && rawObj.config && typeof rawObj.config === 'object'
+            ? rawObj.config
+            : rawObj
+        ) as Record<string, unknown>;
 
         if (Array.isArray(cfg.rooms)) {
           setRooms(cfg.rooms as Room[]);
-          localStorage.setItem('safari_dynamic_rooms', JSON.stringify(cfg.rooms));
+          safeSetLocalStorage('safari_dynamic_rooms', JSON.stringify(cfg.rooms));
+          localStorage.setItem('safari_rooms_3boxes_v1', 'true');
         }
         if (Array.isArray(cfg.galleryItems)) {
-          setGalleryItems(cfg.galleryItems as GalleryItem[]);
-          localStorage.setItem('safari_dynamic_gallery', JSON.stringify(cfg.galleryItems));
+          const nextGallery = cfg.galleryItems as GalleryItem[];
+          setGalleryItems(nextGallery);
+          setGalleryIndex((prev) => (nextGallery.length === 0 ? 0 : Math.min(prev, nextGallery.length - 1)));
+          safeSetLocalStorage('safari_dynamic_gallery', JSON.stringify(nextGallery));
         }
         if (Array.isArray(cfg.amenities)) {
           const nextAmenities = ensureAirConditioningAmenity(cfg.amenities as Amenity[]);
           setAmenities(nextAmenities);
-          localStorage.setItem('safari_dynamic_amenities', JSON.stringify(nextAmenities));
+          safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(nextAmenities));
         }
         if (Array.isArray(cfg.testimonials)) {
           setTestimonials(cfg.testimonials as Testimonial[]);
-          localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(cfg.testimonials));
+          safeSetLocalStorage('safari_dynamic_testimonials', JSON.stringify(cfg.testimonials));
         }
         if (typeof cfg.heroBgImage === 'string') {
           setHeroBgImage(cfg.heroBgImage);
           if (cfg.heroBgImage) {
-            localStorage.setItem('safari_dynamic_hero_bg', cfg.heroBgImage);
+            safeSetLocalStorage('safari_dynamic_hero_bg', cfg.heroBgImage);
           } else {
             localStorage.removeItem('safari_dynamic_hero_bg');
           }
         }
-        if (typeof cfg.heroBgVideo === 'string' && (cfg.heroBgVideo.trim() !== '' || !heroVideoBlobUrlRef.current)) {
-          if (cfg.heroBgVideo.trim() !== '' && heroVideoBlobUrlRef.current) {
+        if (typeof cfg.heroBgVideo === 'string') {
+          if (heroVideoBlobUrlRef.current) {
             URL.revokeObjectURL(heroVideoBlobUrlRef.current);
             heroVideoBlobUrlRef.current = null;
           }
+          clearHeroVideoFromIDB().catch(() => {});
           setHeroBgVideo(cfg.heroBgVideo);
           if (cfg.heroBgVideo.trim() !== '') {
             localStorage.setItem('safari_dynamic_hero_video', cfg.heroBgVideo);
             localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
           } else {
             localStorage.removeItem('safari_dynamic_hero_video');
+            localStorage.removeItem('safari_dynamic_hero_video_mode');
           }
         }
-        if (typeof cfg.updatesVideoUrl === 'string' && (cfg.updatesVideoUrl.trim() !== '' || !updatesVideoBlobUrlRef.current)) {
-          if (cfg.updatesVideoUrl.trim() !== '' && updatesVideoBlobUrlRef.current) {
+        if (typeof cfg.updatesVideoUrl === 'string') {
+          if (updatesVideoBlobUrlRef.current) {
             URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
             updatesVideoBlobUrlRef.current = null;
           }
+          clearUpdatesVideoFromIDB().catch(() => {});
           setUpdatesVideoUrl(cfg.updatesVideoUrl);
           if (cfg.updatesVideoUrl.trim() !== '') {
             localStorage.setItem('safari_dynamic_updates_video', cfg.updatesVideoUrl);
@@ -911,14 +946,19 @@ export default function App() {
             localStorage.removeItem('safari_dynamic_updates_video');
           }
         }
-        if (typeof cfg.brandLogoImage === 'string' && cfg.brandLogoImage.trim() !== '') {
-          setBrandLogoImage(cfg.brandLogoImage);
-          localStorage.setItem('safari_dynamic_logo', cfg.brandLogoImage);
+        if (typeof cfg.brandLogoImage === 'string') {
+          if (cfg.brandLogoImage.trim() !== '') {
+            setBrandLogoImage(cfg.brandLogoImage);
+            safeSetLocalStorage('safari_dynamic_logo', cfg.brandLogoImage);
+          } else {
+            setBrandLogoImage(SAFARI_LODGE_LOGO);
+            localStorage.removeItem('safari_dynamic_logo');
+          }
         }
         if (typeof cfg.ownerPhotoImage === 'string') {
           setOwnerPhotoImage(cfg.ownerPhotoImage);
           if (cfg.ownerPhotoImage) {
-            localStorage.setItem('safari_dynamic_owner_photo', cfg.ownerPhotoImage);
+            safeSetLocalStorage('safari_dynamic_owner_photo', cfg.ownerPhotoImage);
           } else {
             localStorage.removeItem('safari_dynamic_owner_photo');
           }
@@ -930,17 +970,14 @@ export default function App() {
         if (Array.isArray(cfg.diningPhotos) && cfg.diningPhotos.length === 3) {
           const nextDining = cfg.diningPhotos.map((p) => (typeof p === 'string' ? p : ''));
           setDiningPhotos(nextDining);
-          localStorage.setItem('safari_dynamic_dining_photos', JSON.stringify(nextDining));
+          safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(nextDining));
         }
         if (Array.isArray(cfg.saurahaPhotos)) {
           const nextSauraha = cfg.saurahaPhotos.filter((p): p is string => typeof p === 'string' && p.trim() !== '');
           setSaurahaPhotos(nextSauraha);
           setSaurahaPhotoIndex((prev) => (nextSauraha.length === 0 ? 0 : Math.min(prev, nextSauraha.length - 1)));
-          try {
-            localStorage.setItem('safari_dynamic_sauraha_photos', JSON.stringify(nextSauraha));
-          } catch {
-            // ignore storage quota errors
-          }
+          safeSetLocalStorage('safari_dynamic_sauraha_photos', JSON.stringify(nextSauraha));
+          saveSaurahaPhotosToIDB(nextSauraha).catch(() => {});
         }
         if (typeof cfg.instagramUrl === 'string' && cfg.instagramUrl.trim() !== '') {
           setInstagramUrl(cfg.instagramUrl);
@@ -962,14 +999,89 @@ export default function App() {
           setGmailEnquiryTarget(cfg.gmailEnquiryTarget);
           localStorage.setItem('safari_enquiry_gmail', cfg.gmailEnquiryTarget);
         }
+
+        setAutoSyncStatus('synced');
       })
       .catch(() => {
-        // Ignore when running without PHP backend
+        if (active) {
+          setAutoSyncStatus('offline');
+        }
       });
     return () => {
       active = false;
     };
   }, []);
+
+  // Background POST full configuration state to ./api.php whenever cPanel makes an update
+  useEffect(() => {
+    if (!configDirtyRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      configDirtyRef.current = false;
+      const fullConfig = {
+        rooms,
+        galleryItems,
+        amenities,
+        testimonials,
+        heroBgImage,
+        heroBgVideo: heroBgVideo.startsWith('blob:') ? '' : heroBgVideo,
+        updatesVideoUrl: updatesVideoUrl.startsWith('blob:') ? '' : updatesVideoUrl,
+        brandLogoImage: brandLogoImage === SAFARI_LODGE_LOGO ? '' : brandLogoImage,
+        ownerPhotoImage,
+        ownerName,
+        diningPhotos,
+        saurahaPhotos,
+        instagramUrl,
+        facebookUrl,
+        tiktokUrl,
+        whatsappPhone,
+        gmailEnquiryTarget
+      };
+
+      try {
+        const res = await fetch('./api.php', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(fullConfig)
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          setAutoSyncStatus('offline');
+          return;
+        }
+        const data = await res.json();
+        if (res.ok && data && data.ok) {
+          setAutoSyncStatus('synced');
+          console.info('[Safari cPanel] Auto-Sync Active: Configuration saved to site_config.json');
+        } else {
+          setAutoSyncStatus('offline');
+          triggerAdminStatus(`⚠️ Server sync failed: ${data?.error || `HTTP ${res.status}`}`);
+        }
+      } catch {
+        setAutoSyncStatus('offline');
+      }
+    }, 150);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    rooms,
+    galleryItems,
+    amenities,
+    testimonials,
+    heroBgImage,
+    heroBgVideo,
+    updatesVideoUrl,
+    brandLogoImage,
+    ownerPhotoImage,
+    ownerName,
+    diningPhotos,
+    saurahaPhotos,
+    instagramUrl,
+    facebookUrl,
+    tiktokUrl,
+    whatsappPhone,
+    gmailEnquiryTarget
+  ]);
 
   // Check URL parameter for admin access on load (visible by default unless explicitly locked)
   useEffect(() => {
@@ -1038,7 +1150,7 @@ export default function App() {
   const [contactSuccess, setContactSuccess] = useState(false);
 
   // Admin states & forms
-  const [adminTab, setAdminTab] = useState<'rooms' | 'gallery' | 'amenities' | 'hero' | 'reviews' | 'backup'>('rooms');
+  const [adminTab, setAdminTab] = useState<'rooms' | 'gallery' | 'amenities' | 'hero' | 'reviews' | 'leads'>('rooms');
   const [adminStatusMsg, setAdminStatusMsg] = useState<string | null>(null);
   const [compressingImage, setCompressingImage] = useState(false);
 
@@ -1079,6 +1191,7 @@ export default function App() {
     category: 'Lodge',
     imageUrl: ''
   });
+  const [galleryQuickUrl, setGalleryQuickUrl] = useState('');
 
   // Reviews editing/adding form state
   const [editingTestimonialId, setEditingTestimonialId] = useState<string | null>(null);
@@ -1127,108 +1240,39 @@ export default function App() {
     }, 4500);
   };
 
-  // Native client-side file-manager image processors with server upload first and auto-canvas compression fallback
-  const processAndSetImage = async (file: File, onDone: (base64Url: string) => void) => {
-    setCompressingImage(true);
-    const serverUrl = await uploadFileToServer(file);
-    if (serverUrl) {
-      onDone(serverUrl);
-      triggerAdminStatus('⚡ Photo uploaded to server successfully!');
-      setCompressingImage(false);
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let width = img.width;
-        let height = img.height;
-        
-        // Max dimension 1000px for web display
-        const MAX_DIM = 1000;
-        if (width > MAX_DIM || height > MAX_DIM) {
-          if (width > height) {
-            height = Math.round((height * MAX_DIM) / width);
-            width = MAX_DIM;
-          } else {
-            width = Math.round((width * MAX_DIM) / height);
-            height = MAX_DIM;
-          }
-        }
-        
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, width, height);
-          try {
-            // Compress as JPEG at 0.72 quality
-            const base64 = canvas.toDataURL('image/jpeg', 0.72);
-            onDone(base64);
-            triggerAdminStatus('⚡ Photo loaded and optimized successfully!');
-          } catch (err) {
-            console.error('Image compression failed, using original', err);
-            onDone(e.target?.result as string);
-          }
-        } else {
-          onDone(e.target?.result as string);
-        }
-        setCompressingImage(false);
-      };
-      img.onerror = () => {
-        triggerAdminStatus('⚠️ Invalid image file processed!');
-        setCompressingImage(false);
-      };
-      img.src = e.target?.result as string;
-    };
-    reader.onerror = () => {
-      triggerAdminStatus('⚠️ Failed to load file from disk!');
-      setCompressingImage(false);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const compressImageToBase64 = (file: File): Promise<string> => {
+  // Read original file at full quality without any resizing or JPEG compression
+  const readOriginalFileAsDataUrl = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = (e) => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          let width = img.width;
-          let height = img.height;
-          const MAX_DIM = 1000;
-          if (width > MAX_DIM || height > MAX_DIM) {
-            if (width > height) {
-              height = Math.round((height * MAX_DIM) / width);
-              width = MAX_DIM;
-            } else {
-              width = Math.round((width * MAX_DIM) / height);
-              height = MAX_DIM;
-            }
-          }
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            try {
-              resolve(canvas.toDataURL('image/jpeg', 0.72));
-              return;
-            } catch {
-              // Fallback to original data URL
-            }
-          }
-          resolve(e.target?.result as string);
-        };
-        img.onerror = () => reject(new Error('Invalid image file'));
-        img.src = e.target?.result as string;
-      };
+      reader.onload = (e) => resolve(e.target?.result as string);
       reader.onerror = () => reject(new Error('Failed to read image file'));
       reader.readAsDataURL(file);
     });
+  };
+
+  // Upload original image file to server first, or read original file locally only when PHP backend is offline
+  const processAndSetImage = async (file: File, onDone: (imageUrl: string) => void) => {
+    setCompressingImage(true);
+    try {
+      const result = await uploadFileToServer(file);
+      if (result.url) {
+        onDone(result.url);
+        triggerAdminStatus('⚡ Original photo uploaded to server!');
+        return;
+      }
+      if (result.serverError) {
+        triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}`);
+        return;
+      }
+      const dataUrl = await readOriginalFileAsDataUrl(file);
+      onDone(dataUrl);
+      triggerAdminStatus('⚡ Original photo loaded locally (PHP offline)!');
+    } catch (err) {
+      console.error('Failed to process image file', err);
+      triggerAdminStatus('⚠️ Failed to load file from disk!');
+    } finally {
+      setCompressingImage(false);
+    }
   };
 
   const handleSaurahaMultiUpload = async (fileList: FileList | null) => {
@@ -1240,12 +1284,29 @@ export default function App() {
     }
     setCompressingImage(true);
     try {
-      const processed = await Promise.all(
-        files.map(async (file) => (await uploadFileToServer(file)) || (await compressImageToBase64(file)))
-      );
-      const next = [...saurahaPhotos, ...processed];
-      await persistSaurahaPhotos(next);
-      triggerAdminStatus(`⚡ Added ${processed.length} photo${processed.length > 1 ? 's' : ''} to Discover Sauraha!`);
+      const processed: string[] = [];
+      let serverErrMsg = '';
+      for (const file of files) {
+        const res = await uploadFileToServer(file);
+        if (res.url) {
+          processed.push(res.url);
+        } else if (res.serverError) {
+          serverErrMsg = res.serverError;
+        } else {
+          processed.push(await readOriginalFileAsDataUrl(file));
+        }
+      }
+      if (processed.length > 0) {
+        const next = [...saurahaPhotos, ...processed];
+        await persistSaurahaPhotos(next);
+        triggerAdminStatus(
+          serverErrMsg
+            ? `⚡ Added ${processed.length} photo(s). Some failed: ${serverErrMsg}`
+            : `⚡ Added ${processed.length} original photo${processed.length > 1 ? 's' : ''} to Highlights (Discover Sauraha)!`
+        );
+      } else if (serverErrMsg) {
+        triggerAdminStatus(`⚠️ Server upload error: ${serverErrMsg}`);
+      }
     } catch (err) {
       console.error(err);
       triggerAdminStatus('⚠️ Some selected images could not be processed.');
@@ -1278,7 +1339,7 @@ export default function App() {
     } catch (err) {
       console.error(err);
     }
-    saveConfigToServer({ saurahaPhotos: DEFAULT_SAURAHA_PHOTOS });
+    markConfigDirty();
     triggerAdminStatus('🔄 Discover Sauraha photos restored to defaults!');
   };
 
@@ -1338,16 +1399,16 @@ export default function App() {
     }
 
     setRooms(updatedRooms);
-    localStorage.setItem('safari_dynamic_rooms', JSON.stringify(updatedRooms));
-    saveConfigToServer({ rooms: updatedRooms });
+    safeSetLocalStorage('safari_dynamic_rooms', JSON.stringify(updatedRooms));
+    markConfigDirty();
     setEditingRoomId(null);
   };
 
   const deleteRoom = (id: string) => {
     const updatedRooms = rooms.filter(r => r.id !== id);
     setRooms(updatedRooms);
-    localStorage.setItem('safari_dynamic_rooms', JSON.stringify(updatedRooms));
-    saveConfigToServer({ rooms: updatedRooms });
+    safeSetLocalStorage('safari_dynamic_rooms', JSON.stringify(updatedRooms));
+    markConfigDirty();
     triggerAdminStatus('🗑️ Suite removed from database!');
     if (selectedRoomForBooking?.id === id) {
       setSelectedRoomForBooking(null);
@@ -1371,13 +1432,13 @@ export default function App() {
   };
 
   const saveGallery = () => {
-    if (!galleryForm.title || !galleryForm.imageUrl) {
-      triggerAdminStatus('⚠️ Please fill in both title and image URL');
+    if (!galleryForm.imageUrl) {
+      triggerAdminStatus('⚠️ Please upload a photo or paste an image URL');
       return;
     }
     const finalItem: GalleryItem = {
       id: galleryForm.id || 'g-' + Date.now(),
-      title: galleryForm.title,
+      title: (galleryForm.title || '').trim() || 'Lodge View',
       category: galleryForm.category || 'Lodge',
       imageUrl: galleryForm.imageUrl
     };
@@ -1385,24 +1446,92 @@ export default function App() {
     let updated: GalleryItem[];
     if (editingGalleryId === 'new') {
       updated = [...galleryItems, finalItem];
-      triggerAdminStatus('🎉 New Gallery image added!');
+      triggerAdminStatus('🎉 New Photo Gallery image added!');
     } else {
       updated = galleryItems.map(item => item.id === editingGalleryId ? finalItem : item);
-      triggerAdminStatus('✏️ Gallery image details updated!');
+      triggerAdminStatus('✏️ Photo Gallery image updated!');
     }
 
     setGalleryItems(updated);
-    localStorage.setItem('safari_dynamic_gallery', JSON.stringify(updated));
-    saveConfigToServer({ galleryItems: updated });
+    safeSetLocalStorage('safari_dynamic_gallery', JSON.stringify(updated));
+    markConfigDirty();
     setEditingGalleryId(null);
+  };
+
+  const handleGalleryMultiUpload = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    if (files.length === 0) {
+      triggerAdminStatus('⚠️ Please select valid image files (JPG, PNG, WebP).');
+      return;
+    }
+    setCompressingImage(true);
+    try {
+      const uploaded: GalleryItem[] = [];
+      let serverErrMsg = '';
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        const res = await uploadFileToServer(file);
+        let url: string | null = res.url;
+        if (!url) {
+          if (res.serverError) {
+            serverErrMsg = res.serverError;
+            continue;
+          }
+          url = await readOriginalFileAsDataUrl(file);
+        }
+        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || `Lodge Gallery ${galleryItems.length + idx + 1}`;
+        uploaded.push({
+          id: `g-${Date.now()}-${idx}`,
+          title: cleanTitle,
+          category: 'Lodge',
+          imageUrl: url
+        });
+      }
+      if (uploaded.length > 0) {
+        const updated = [...galleryItems, ...uploaded];
+        setGalleryItems(updated);
+        safeSetLocalStorage('safari_dynamic_gallery', JSON.stringify(updated));
+        markConfigDirty();
+        triggerAdminStatus(
+          serverErrMsg
+            ? `🎉 Added ${uploaded.length} photo(s). Some failed: ${serverErrMsg}`
+            : `🎉 Added ${uploaded.length} photo${uploaded.length > 1 ? 's' : ''} to Photo Gallery!`
+        );
+      } else if (serverErrMsg) {
+        triggerAdminStatus(`⚠️ Server upload error: ${serverErrMsg}`);
+      }
+    } catch (err) {
+      console.error(err);
+      triggerAdminStatus('⚠️ Some selected images could not be uploaded.');
+    } finally {
+      setCompressingImage(false);
+    }
+  };
+
+  const handleAddGalleryPhotoUrl = () => {
+    const trimmed = galleryQuickUrl.trim();
+    if (!trimmed) return;
+    const newItem: GalleryItem = {
+      id: 'g-' + Date.now(),
+      title: `Lodge Gallery ${galleryItems.length + 1}`,
+      category: 'Lodge',
+      imageUrl: trimmed
+    };
+    const updated = [...galleryItems, newItem];
+    setGalleryItems(updated);
+    safeSetLocalStorage('safari_dynamic_gallery', JSON.stringify(updated));
+    markConfigDirty();
+    setGalleryQuickUrl('');
+    triggerAdminStatus('✅ Photo URL added to Photo Gallery!');
   };
 
   const deleteGalleryItem = (id: string) => {
     const updated = galleryItems.filter(item => item.id !== id);
     setGalleryItems(updated);
-    localStorage.setItem('safari_dynamic_gallery', JSON.stringify(updated));
-    saveConfigToServer({ galleryItems: updated });
-    triggerAdminStatus('🗑️ Gallery item deleted!');
+    safeSetLocalStorage('safari_dynamic_gallery', JSON.stringify(updated));
+    markConfigDirty();
+    triggerAdminStatus('🗑️ Photo Gallery item deleted!');
     if (galleryIndex >= updated.length) {
       setGalleryIndex(0);
     }
@@ -1450,16 +1579,16 @@ export default function App() {
     }
 
     setAmenities(updated);
-    localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
-    saveConfigToServer({ amenities: updated });
+    safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
+    markConfigDirty();
     setEditingAmenityId(null);
   };
 
   const deleteAmenity = (id: string) => {
     const updated = amenities.filter(item => item.id !== id);
     setAmenities(updated);
-    localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
-    saveConfigToServer({ amenities: updated });
+    safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
+    markConfigDirty();
     triggerAdminStatus('🗑️ Amenity deleted!');
   };
 
@@ -1510,7 +1639,7 @@ export default function App() {
 
     setTestimonials(updated);
     localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(updated));
-    saveConfigToServer({ testimonials: updated });
+    markConfigDirty();
     setEditingTestimonialId(null);
   };
 
@@ -1518,7 +1647,7 @@ export default function App() {
     const updated = testimonials.filter(item => item.id !== id);
     setTestimonials(updated);
     localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(updated));
-    saveConfigToServer({ testimonials: updated });
+    markConfigDirty();
     triggerAdminStatus('🗑️ Guest Review removed!');
   };
 
@@ -1549,130 +1678,60 @@ export default function App() {
   };
 
   const resetToFactoryDefaults = () => {
-    if (window.confirm('Wipe dynamically updated suites, images, amenities, and reviews? This restores the factory default state.')) {
+    if (window.confirm('Wipe all customized suites, photos, videos, links, amenities, and reviews? This restores the factory default state.')) {
       localStorage.removeItem('safari_dynamic_rooms');
       localStorage.removeItem('safari_dynamic_gallery');
       localStorage.removeItem('safari_dynamic_testimonials');
       localStorage.removeItem('safari_dynamic_amenities');
       localStorage.removeItem('safari_dynamic_hero_bg');
+      localStorage.removeItem('safari_dynamic_hero_video');
+      localStorage.removeItem('safari_dynamic_hero_video_mode');
+      localStorage.removeItem('safari_dynamic_updates_video');
+      localStorage.removeItem('safari_dynamic_logo');
       localStorage.removeItem('safari_dynamic_owner_photo');
+      localStorage.removeItem('safari_dynamic_owner_name');
       localStorage.removeItem('safari_dynamic_dining_photos');
       localStorage.removeItem('safari_dynamic_sauraha_photos');
+      localStorage.removeItem('safari_social_instagram');
+      localStorage.removeItem('safari_social_facebook');
+      localStorage.removeItem('safari_social_tiktok');
+      localStorage.removeItem('safari_social_whatsapp');
+      localStorage.removeItem('safari_enquiry_gmail');
+      if (heroVideoBlobUrlRef.current) {
+        URL.revokeObjectURL(heroVideoBlobUrlRef.current);
+        heroVideoBlobUrlRef.current = null;
+      }
+      if (updatesVideoBlobUrlRef.current) {
+        URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+        updatesVideoBlobUrlRef.current = null;
+      }
       setRooms(ROOMS);
       setGalleryItems(GALLERY_ITEMS);
       setTestimonials(TESTIMONIALS);
       setAmenities(AMENITIES);
       setHeroBgImage('');
+      setHeroBgVideo('');
+      setUpdatesVideoUrl('');
+      setBrandLogoImage(SAFARI_LODGE_LOGO);
       setOwnerPhotoImage('');
+      setOwnerName(DEFAULT_OWNER_NAME);
       setDiningPhotos(DEFAULT_DINING_PHOTOS);
       setSaurahaPhotos(DEFAULT_SAURAHA_PHOTOS);
+      setInstagramUrl('https://instagram.com');
+      setFacebookUrl('https://facebook.com');
+      setTiktokUrl('https://tiktok.com');
+      setWhatsappPhone('9779700863273');
+      setGmailEnquiryTarget('safarilodgechitwan@gmail.com');
       clearSaurahaPhotosFromIDB().catch(err => console.error(err));
-      saveConfigToServer({
-        rooms: ROOMS,
-        galleryItems: GALLERY_ITEMS,
-        testimonials: TESTIMONIALS,
-        amenities: AMENITIES,
-        heroBgImage: '',
-        ownerPhotoImage: '',
-        diningPhotos: DEFAULT_DINING_PHOTOS,
-        saurahaPhotos: DEFAULT_SAURAHA_PHOTOS
-      });
+      clearHeroVideoFromIDB().catch(err => console.error(err));
+      clearUpdatesVideoFromIDB().catch(err => console.error(err));
+      markConfigDirty();
       setEditingRoomId(null);
       setEditingGalleryId(null);
       setEditingTestimonialId(null);
       setEditingAmenityId(null);
       triggerAdminStatus('🔄 Lodge database restored to default static templates.');
     }
-  };
-
-  // JSON Import/Export Backup
-  const downloadBackupBytes = () => {
-    const backupObj = {
-      rooms,
-      galleryItems,
-      testimonials,
-      amenities,
-      activeBookings,
-      enquiries
-    };
-    const jsonStr = JSON.stringify(backupObj, null, 2);
-    const blob = new Blob([jsonStr], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `safari_lodge_database_backup_${new Date().toISOString().slice(0, 10)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    triggerAdminStatus('📥 Backup downloaded successfully!');
-  };
-
-  const handleJSONUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const parsed = JSON.parse(event.target?.result as string);
-        if (parsed && typeof parsed === 'object') {
-          let hasUpdated = false;
-          const serverPatch: Record<string, unknown> = {};
-
-          if (Array.isArray(parsed.rooms)) {
-            setRooms(parsed.rooms);
-            localStorage.setItem('safari_dynamic_rooms', JSON.stringify(parsed.rooms));
-            serverPatch.rooms = parsed.rooms;
-            hasUpdated = true;
-          }
-          if (Array.isArray(parsed.galleryItems)) {
-            setGalleryItems(parsed.galleryItems);
-            localStorage.setItem('safari_dynamic_gallery', JSON.stringify(parsed.galleryItems));
-            serverPatch.galleryItems = parsed.galleryItems;
-            hasUpdated = true;
-          }
-          if (Array.isArray(parsed.testimonials)) {
-            setTestimonials(parsed.testimonials);
-            localStorage.setItem('safari_dynamic_testimonials', JSON.stringify(parsed.testimonials));
-            serverPatch.testimonials = parsed.testimonials;
-            hasUpdated = true;
-          }
-          if (Array.isArray(parsed.activeBookings)) {
-            setActiveBookings(parsed.activeBookings);
-            localStorage.setItem('safari_bookings', JSON.stringify(parsed.activeBookings));
-            hasUpdated = true;
-          }
-          if (Array.isArray(parsed.enquiries)) {
-            setEnquiries(parsed.enquiries);
-            localStorage.setItem('safari_enquiries', JSON.stringify(parsed.enquiries));
-            hasUpdated = true;
-          }
-          if (Array.isArray(parsed.amenities)) {
-            setAmenities(parsed.amenities);
-            localStorage.setItem('safari_dynamic_amenities', JSON.stringify(parsed.amenities));
-            serverPatch.amenities = parsed.amenities;
-            hasUpdated = true;
-          }
-
-          if (hasUpdated) {
-            if (Object.keys(serverPatch).length > 0) {
-              saveConfigToServer(serverPatch);
-            }
-            triggerAdminStatus('📥 Lodge database successfully bulk restored!');
-          } else {
-            triggerAdminStatus('⚠️ File parsed but no recognized arrays (rooms, galleryItems, etc.) found.');
-          }
-        } else {
-          triggerAdminStatus('⚠️ Invalid format. File must be a valid JSON object.');
-        }
-      } catch (err) {
-        console.error(err);
-        triggerAdminStatus('⚠️ File upload parsing error.');
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
   };
 
   const lockConsole = () => {
@@ -2097,7 +2156,7 @@ export default function App() {
                 const currentPhoto = saurahaPhotos[safeIdx];
                 return (
                   <>
-                    <div className={`relative h-[320px] sm:h-[440px] md:h-[520px] w-full rounded-2xl overflow-hidden border border-brass/30 bg-white ${saurahaPhotos.length > 0 ? 'shadow-md' : ''}`}>
+                    <div className={`relative h-[320px] sm:h-[440px] md:h-[520px] w-full rounded-2xl overflow-hidden border border-brass/30 ${saurahaPhotos.length > 0 ? 'shadow-md' : ''}`}>
                       {saurahaPhotos.length > 0 && currentPhoto && (
                         <button
                           type="button"
@@ -2230,7 +2289,7 @@ export default function App() {
                 className="bg-[#f4f7f9] rounded-lg border border-brass/25 hover:border-brass/50 overflow-hidden flex flex-col justify-between shadow-sm hover:shadow-md transition-all duration-300 relative group"
               >
                 {/* Clean Image Banner (2 Photos per Room) */}
-                <div className="relative h-64 sm:h-72 overflow-hidden bg-white border-b border-brass/20">
+                <div className="relative h-64 sm:h-72 overflow-hidden border-b border-brass/20">
                   {roomPhotos.length > 0 && activePhotoSrc ? (
                     <>
                       <img
@@ -2359,17 +2418,32 @@ export default function App() {
             Our Hotel Tour And Updates
           </h2>
 
-          <div className={`w-full max-w-4xl mx-auto aspect-video rounded-xl overflow-hidden border border-brass/30 ${updatesVideoUrl ? '' : 'bg-white'}`}>
-            {updatesVideoUrl ? (
-              <video
-                key={updatesVideoUrl}
-                src={updatesVideoUrl}
-                controls
-                playsInline
-                preload="metadata"
-                className="w-full h-full object-cover"
-              />
-            ) : null}
+          <div className="w-full max-w-4xl mx-auto aspect-video rounded-xl overflow-hidden border border-brass/30">
+            {updatesVideoUrl ? (() => {
+              const tourMedia = resolveHeroVideoMedia(updatesVideoUrl);
+              if (tourMedia.isYoutube) {
+                return (
+                  <iframe
+                    key={tourMedia.src}
+                    src={tourMedia.src}
+                    title="Our Hotel Tour And Updates"
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    allowFullScreen
+                    className="w-full h-full border-0"
+                  />
+                );
+              }
+              return (
+                <video
+                  key={tourMedia.src}
+                  src={tourMedia.src}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="w-full h-full object-cover"
+                />
+              );
+            })() : null}
           </div>
         </div>
       </section>
@@ -2410,7 +2484,7 @@ export default function App() {
                 const activeIdx = activeDiningPhotos.length > 0 ? diningPhotoIndex % activeDiningPhotos.length : 0;
                 const activeSrc = activeDiningPhotos[activeIdx];
                 return (
-                  <div className={`relative h-80 sm:h-[420px] rounded-2xl overflow-hidden border border-brass/30 group bg-white ${activeDiningPhotos.length > 0 ? 'shadow-md' : ''}`}>
+                  <div className={`relative h-80 sm:h-[420px] rounded-2xl overflow-hidden border border-brass/30 group ${activeDiningPhotos.length > 0 ? 'shadow-md' : ''}`}>
                     {activeDiningPhotos.length > 0 && activeSrc ? (
                       <>
                         <img
@@ -2571,13 +2645,13 @@ export default function App() {
                 className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-5 sm:p-6 rounded-xl bg-white/5 hover:bg-white/10 border border-brass/25 hover:border-brass/60 shadow-sm transition-all duration-300 group"
               >
                 <div className="flex items-start sm:items-center gap-4 sm:gap-5 flex-1">
-                  {/* Empty Logo Box (Directly upload logo from cPanel) */}
-                  <div className="w-12 h-12 rounded-xl bg-white flex items-center justify-center shrink-0 border border-brass/30 overflow-hidden">
+                  {/* Amenity Photo Frame (zero white border when photo is added) */}
+                  <div className={`w-14 h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden ${amen.logoUrl ? '' : 'border border-brass/30'}`}>
                     {amen.logoUrl ? (
                       <img
                         src={amen.logoUrl}
                         alt={`${amen.name} logo`}
-                        className="w-full h-full object-contain p-1.5"
+                        className="w-full h-full object-cover"
                         referrerPolicy="no-referrer"
                       />
                     ) : null}
@@ -2640,7 +2714,7 @@ export default function App() {
 
           {/* Hotel Owner Photo Box & Name */}
           <div className="pt-4 flex flex-col items-center text-center space-y-3">
-            <div className={`relative w-64 sm:w-72 h-72 sm:h-80 rounded-2xl overflow-hidden border-2 border-brass/40 bg-white group ${ownerPhotoImage ? 'shadow-md' : ''}`}>
+            <div className={`relative w-64 sm:w-72 h-72 sm:h-80 rounded-2xl overflow-hidden border-2 border-brass/40 group ${ownerPhotoImage ? 'shadow-md' : ''}`}>
               {ownerPhotoImage ? (
                 <>
                   <img
@@ -2689,102 +2763,106 @@ export default function App() {
           </div>
 
           {/* Gallery Items sliding carousel with dynamic layout transitions */}
-          <div className="relative max-w-7xl mx-auto px-4 md:px-12 mb-10 group">
-            
-            {/* Main Interactive Stage */}
-            <div className={`relative h-[400px] sm:h-[550px] md:h-[650px] lg:h-[750px] w-full bg-white rounded-2xl overflow-hidden border border-brass/30 ${filteredGallery.length > 0 ? 'shadow-md' : ''}`}>
-              {filteredGallery.length > 0 && filteredGallery[galleryIndex] && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setZoomedPhoto({
-                      src: filteredGallery[galleryIndex].imageUrl,
-                      alt: filteredGallery[galleryIndex].title || 'Safari Wildlife Lodge Gallery'
-                    })
-                  }
-                  aria-label="View full gallery photo"
-                  title="View full photo"
-                  className="absolute top-3 right-3 z-20 w-9 h-9 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-                >
-                  <Eye className="w-4 h-4" />
-                </button>
-              )}
-              {filteredGallery.length > 0 ? (
-                <AnimatePresence initial={false} custom={slideDirection} mode="wait">
-                  <motion.div
-                    key={filteredGallery[galleryIndex]?.id || galleryIndex}
-                    custom={slideDirection}
-                    variants={slideVariants}
-                    initial="enter"
-                    animate="center"
-                    exit="exit"
-                    drag="x"
-                    dragConstraints={{ left: 0, right: 0 }}
-                    dragElastic={0.6}
-                    onDragEnd={(e, { offset }) => {
-                      const swipe = offset.x;
-                      if (swipe < -60) {
-                        handleNextGallery();
-                      } else if (swipe > 60) {
-                        handlePrevGallery();
-                      }
-                    }}
-                    className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing select-none flex flex-col justify-end"
-                  >
-                    {/* Background Slide Image */}
-                    <img
-                      src={filteredGallery[galleryIndex]?.imageUrl}
-                      alt={filteredGallery[galleryIndex]?.title}
-                      className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                      referrerPolicy="no-referrer"
-                    />
-                  </motion.div>
-                </AnimatePresence>
-              ) : null}
-            </div>
-
-            {/* Slider Navigation Arrows */}
-            {filteredGallery.length > 1 && (
-              <>
-                <button
-                  onClick={handlePrevGallery}
-                  className="absolute left-[-16px] md:left-2 top-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
-                  aria-label="Previous Slide"
-                >
-                  <ChevronLeft className="w-6 h-6" />
-                </button>
-                <button
-                  onClick={handleNextGallery}
-                  className="absolute right-[-16px] md:right-2 top-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
-                  aria-label="Next Slide"
-                >
-                  <ChevronRight className="w-6 h-6" />
-                </button>
-              </>
-            )}
-
-            {/* Indicator Dots & Slide Counter info */}
-            {filteredGallery.length > 1 && (
-              <div className="flex items-center justify-between mt-6 px-2">
-                <span className="text-xs font-mono text-teal-dark/65 font-bold tracking-wide">
-                  {(galleryIndex + 1).toString().padStart(2, '0')} <span className="text-brass">/</span> {filteredGallery.length.toString().padStart(2, '0')}
-                </span>
-                <div className="flex gap-2.5">
-                  {filteredGallery.map((_, idx) => (
+          {(() => {
+            const safeGalleryIndex = filteredGallery.length > 0 ? Math.min(galleryIndex, filteredGallery.length - 1) : 0;
+            const currentGalleryItem = filteredGallery[safeGalleryIndex];
+            return (
+              <div className="relative max-w-7xl mx-auto px-4 md:px-12 mb-10 group">
+                {/* Main Interactive Stage */}
+                <div className={`relative h-[400px] sm:h-[550px] md:h-[650px] lg:h-[750px] w-full rounded-2xl overflow-hidden border border-brass/30 ${filteredGallery.length > 0 ? 'shadow-md' : ''}`}>
+                  {filteredGallery.length > 0 && currentGalleryItem && (
                     <button
-                      key={idx}
-                      onClick={() => {
-                        setSlideDirection(idx > galleryIndex ? 'right' : 'left');
-                        setGalleryIndex(idx);
-                      }}
-                      className={`h-2 rounded-full transition-all duration-300 ${idx === galleryIndex ? 'bg-brass w-8 border border-teal-dark/30' : 'bg-teal-dark/20 w-2 hover:bg-teal-dark/50'}`}
-                      aria-label={`Go to slide ${idx + 1}`}
-                    />
-                  ))}
+                      type="button"
+                      onClick={() =>
+                        setZoomedPhoto({
+                          src: currentGalleryItem.imageUrl,
+                          alt: currentGalleryItem.title || 'Safari Wildlife Lodge Gallery'
+                        })
+                      }
+                      aria-label="View full gallery photo"
+                      title="View full photo"
+                      className="absolute top-3 right-3 z-20 w-9 h-9 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
+                    >
+                      <Eye className="w-4 h-4" />
+                    </button>
+                  )}
+                  {filteredGallery.length > 0 && currentGalleryItem ? (
+                    <AnimatePresence initial={false} custom={slideDirection} mode="wait">
+                      <motion.div
+                        key={currentGalleryItem.id || safeGalleryIndex}
+                        custom={slideDirection}
+                        variants={slideVariants}
+                        initial="enter"
+                        animate="center"
+                        exit="exit"
+                        drag="x"
+                        dragConstraints={{ left: 0, right: 0 }}
+                        dragElastic={0.6}
+                        onDragEnd={(_, { offset }) => {
+                          const swipe = offset.x;
+                          if (swipe < -60) {
+                            handleNextGallery();
+                          } else if (swipe > 60) {
+                            handlePrevGallery();
+                          }
+                        }}
+                        className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing select-none flex flex-col justify-end"
+                      >
+                        <img
+                          src={currentGalleryItem.imageUrl}
+                          alt={currentGalleryItem.title}
+                          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                          referrerPolicy="no-referrer"
+                        />
+                      </motion.div>
+                    </AnimatePresence>
+                  ) : null}
                 </div>
+
+                {/* Slider Navigation Arrows */}
+                {filteredGallery.length > 1 && (
+                  <>
+                    <button
+                      onClick={handlePrevGallery}
+                      className="absolute left-[-16px] md:left-2 top-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
+                      aria-label="Previous Slide"
+                    >
+                      <ChevronLeft className="w-6 h-6" />
+                    </button>
+                    <button
+                      onClick={handleNextGallery}
+                      className="absolute right-[-16px] md:right-2 top-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
+                      aria-label="Next Slide"
+                    >
+                      <ChevronRight className="w-6 h-6" />
+                    </button>
+                  </>
+                )}
+
+                {/* Indicator Dots & Slide Counter info */}
+                {filteredGallery.length > 1 && (
+                  <div className="flex items-center justify-between mt-6 px-2">
+                    <span className="text-xs font-mono text-teal-dark/65 font-bold tracking-wide">
+                      {(safeGalleryIndex + 1).toString().padStart(2, '0')} <span className="text-brass">/</span> {filteredGallery.length.toString().padStart(2, '0')}
+                    </span>
+                    <div className="flex gap-2.5">
+                      {filteredGallery.map((_, idx) => (
+                        <button
+                          key={idx}
+                          onClick={() => {
+                            setSlideDirection(idx > safeGalleryIndex ? 'right' : 'left');
+                            setGalleryIndex(idx);
+                          }}
+                          className={`h-2 rounded-full transition-all duration-300 ${idx === safeGalleryIndex ? 'bg-brass w-8 border border-teal-dark/30' : 'bg-teal-dark/20 w-2 hover:bg-teal-dark/50'}`}
+                          aria-label={`Go to slide ${idx + 1}`}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            );
+          })()}
 
         </motion.div>
       </section>
@@ -3155,12 +3233,6 @@ export default function App() {
         {/* Outer credit line */}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6 text-center text-[10px] font-mono text-warm-white/45 space-y-1.5">
           <p>© 2026 Safari Wildlife Lodge & Camp. Ratnanagar, Chitwan. All Rights Reserved.</p>
-          <p className="text-[11px] text-warm-white/60 tracking-wide">
-            Made by Crafora Labs, Chitwan
-          </p>
-          <p className="text-[9px] text-warm-white/25 text-center tracking-widest pt-0.5">
-            9802971617
-          </p>
         </div>
       </footer>
 
@@ -3215,7 +3287,7 @@ export default function App() {
         onBookingSuccess={handleBookingSuccess}
       />
 
-      <WhatsAppFloat />
+      <WhatsAppFloat phone={whatsappPhone} />
 
       {/* MOBILE NAV DRAWER */}
       <AnimatePresence>
@@ -3373,8 +3445,17 @@ export default function App() {
                   <h3 className="font-serif text-sm sm:text-base font-bold tracking-wider text-brass truncate">
                     Safari Wildlife cPanel
                   </h3>
-                  <p className="text-[9px] font-mono text-zinc-500 hidden sm:block">
-                    Live System Console Connection: <span className="text-emerald-500 font-bold">ACTIVE LOCAL STORAGE</span>
+                  <p className="text-[9px] font-mono text-zinc-500">
+                    Sync Status:{' '}
+                    {autoSyncStatus === 'synced' ? (
+                      <span className="text-emerald-400 font-bold">● AUTO-SYNC ACTIVE</span>
+                    ) : autoSyncStatus === 'syncing' ? (
+                      <span className="text-amber-400 font-bold animate-pulse">● SYNCING TO SERVER...</span>
+                    ) : autoSyncStatus === 'offline' ? (
+                      <span className="text-zinc-400 font-bold">● LOCAL STORAGE FALLBACK</span>
+                    ) : (
+                      <span className="text-zinc-400 font-bold">CONNECTING...</span>
+                    )}
                   </p>
                 </div>
               </div>
@@ -3389,7 +3470,7 @@ export default function App() {
               <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
                 <button
                   onClick={resetToFactoryDefaults}
-                  className="px-2.5 py-1 bg-zinc-950 hover:bg-zinc-850 hover:text-brass text-zinc-300 border border-zinc-800/80 rounded text-[10px] font-mono flex items-center gap-1 transition cursor-pointer"
+                  className="px-2.5 py-1 bg-zinc-950 hover:bg-zinc-800 hover:text-brass text-zinc-300 border border-zinc-800/80 rounded text-[10px] font-mono flex items-center gap-1 transition cursor-pointer"
                   title="Wipe modifications and restore default template"
                 >
                   <RefreshCw className="w-3 h-3 text-brass/80" />
@@ -3407,7 +3488,7 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => setIsAdminPanelOpen(false)}
-                  className="p-1 bg-zinc-950 hover:bg-zinc-850 hover:text-zinc-200 text-zinc-500 border border-zinc-800/80 rounded transition cursor-pointer"
+                  className="p-1 bg-zinc-950 hover:bg-zinc-800 hover:text-zinc-200 text-zinc-500 border border-zinc-800/80 rounded transition cursor-pointer"
                   title="Close cPanel"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -3417,21 +3498,23 @@ export default function App() {
 
             {/* Tab Nav */}
             <div className="bg-zinc-900/60 px-6 py-2 border-b border-zinc-800 flex gap-1 overflow-x-auto whitespace-nowrap scrollbar-none shrink-0">
-              {(['rooms', 'gallery', 'amenities', 'hero', 'reviews', 'backup'] as const).map((tab) => {
+              {(['rooms', 'gallery', 'amenities', 'hero', 'reviews', 'leads'] as const).map((tab) => {
                 const isActive = adminTab === tab;
+                const leadCount = activeBookings.length + enquiries.length;
                 const labels = {
                   rooms: '🏨 Manage Suites',
-                  gallery: '🖼️ Manage Gallery Slider hover',
+                  gallery: '🖼️ Photo Gallery',
                   amenities: '✨ Manage Amenities',
-                  hero: '🌅 Logo & Banner',
+                  hero: '🌅 Logo, Banners & Highlights',
                   reviews: '⭐ Manage Reviews',
-                  backup: '⚙️ JSON Backup System'
+                  leads: `📋 Bookings${leadCount > 0 ? ` (${leadCount})` : ''}`
                 };
                 return (
                   <button
                     key={tab}
                     onClick={() => {
                       setAdminTab(tab);
+                      if (tab === 'leads') refreshEnquiries();
                     }}
                     className={`px-4 py-2 rounded font-mono text-xs uppercase tracking-wider font-bold transition cursor-pointer shrink-0 ${
                       isActive 
@@ -3483,7 +3566,7 @@ export default function App() {
                               value={roomForm.id}
                               disabled={editingRoomId !== 'new'}
                               onChange={(e) => setRoomForm({ ...roomForm, id: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-805 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 disabled:opacity-50"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 disabled:opacity-50"
                               placeholder="deluxe-room"
                             />
                           </div>
@@ -3493,7 +3576,7 @@ export default function App() {
                               type="text"
                               value={roomForm.name}
                               onChange={(e) => setRoomForm({ ...roomForm, name: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none"
                               placeholder="e.g. Royal Canopy Forest Suite"
                             />
                           </div>
@@ -3503,7 +3586,7 @@ export default function App() {
                               value={roomForm.description}
                               onChange={(e) => setRoomForm({ ...roomForm, description: e.target.value })}
                               rows={3}
-                              className="w-full bg-zinc-950 border border-zinc-855 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-650 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-500 focus:border-brass focus:outline-none"
                               placeholder="Description details..."
                             />
                           </div>
@@ -3513,7 +3596,7 @@ export default function App() {
                               type="number"
                               value={roomForm.priceNpr}
                               onChange={(e) => setRoomForm({ ...roomForm, priceNpr: Number(e.target.value) })}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                             />
                           </div>
                           <div>
@@ -3522,7 +3605,7 @@ export default function App() {
                               type="text"
                               value={roomForm.highlight}
                               onChange={(e) => setRoomForm({ ...roomForm, highlight: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-855 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                               placeholder="Private balcony overviewing nature"
                             />
                           </div>
@@ -3532,7 +3615,7 @@ export default function App() {
                               type="text"
                               value={roomForm.size}
                               onChange={(e) => setRoomForm({ ...roomForm, size: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                               placeholder="e.g. 55 m²"
                             />
                           </div>
@@ -3542,7 +3625,7 @@ export default function App() {
                               type="text"
                               value={roomForm.bedType}
                               onChange={(e) => setRoomForm({ ...roomForm, bedType: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                               placeholder="1 Extra-Large King Bed"
                             />
                           </div>
@@ -3552,7 +3635,7 @@ export default function App() {
                               type="text"
                               value={roomAmenityInput}
                               onChange={(e) => setRoomAmenityInput(e.target.value)}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                               placeholder="Air Conditioning, Free Wi-Fi, Forest View, Private Jacuzzi"
                             />
                           </div>
@@ -3562,7 +3645,7 @@ export default function App() {
                               type="number"
                               value={roomForm.capacity}
                               onChange={(e) => setRoomForm({ ...roomForm, capacity: Number(e.target.value) })}
-                              className="w-full bg-zinc-950 border border-zinc-855 text-zinc-100 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
                             />
                           </div>
                           <div className="md:col-span-2 space-y-2">
@@ -3570,9 +3653,9 @@ export default function App() {
                               Suite Picture 1 Source
                             </label>
                             
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4.5 rounded border border-zinc-800">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4 rounded border border-zinc-800">
                               {/* Direct File Upload */}
-                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[120px]">
+                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[120px]">
                                 <input
                                   type="file"
                                   accept="image/*"
@@ -3583,13 +3666,14 @@ export default function App() {
                                         setRoomForm(prev => ({ ...prev, imageUrl: base64 }));
                                       });
                                     }
+                                    e.target.value = '';
                                   }}
                                   className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                   id="suite-upload-input"
                                 />
                                 <Upload className={`w-6 h-6 mb-2 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                                <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                                  {compressingImage ? 'COMPRESSING...' : 'UPLOAD FROM FILE MANAGER'}
+                                <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                                  {compressingImage ? 'UPLOADING...' : 'UPLOAD FROM FILE MANAGER'}
                                 </span>
                                 <span className="text-[9px] text-zinc-400 font-mono mt-1">Directly select JPG/PNG file from Device</span>
                               </div>
@@ -3608,17 +3692,26 @@ export default function App() {
                                 </div>
                                 
                                 {roomForm.imageUrl && (
-                                  <div className="flex items-center gap-2 bg-zinc-905/60 p-2 rounded border border-zinc-850">
-                                    <img 
-                                      src={roomForm.imageUrl} 
-                                      className="w-10 h-10 object-cover rounded border border-zinc-700 bg-zinc-950" 
-                                      alt="Preview" 
-                                      referrerPolicy="no-referrer"
-                                    />
-                                    <div className="overflow-hidden">
-                                      <span className="text-[9px] text-emerald-400 font-mono font-bold block uppercase tracking-wider">● Image 1 Connected</span>
-                                      <span className="text-[9px] text-zinc-400 font-mono block truncate">{roomForm.imageUrl.startsWith('data:') ? 'Base64 Loaded' : roomForm.imageUrl}</span>
+                                  <div className="flex items-center justify-between gap-2 bg-zinc-900/60 p-2 rounded border border-zinc-800">
+                                    <div className="flex items-center gap-2 overflow-hidden">
+                                      <img 
+                                        src={roomForm.imageUrl} 
+                                        className="w-10 h-10 object-cover rounded border border-zinc-700 bg-zinc-950 shrink-0" 
+                                        alt="Preview" 
+                                        referrerPolicy="no-referrer"
+                                      />
+                                      <div className="overflow-hidden">
+                                        <span className="text-[9px] text-emerald-400 font-mono font-bold block uppercase tracking-wider">● Image 1 Connected</span>
+                                        <span className="text-[9px] text-zinc-400 font-mono block truncate">{roomForm.imageUrl.startsWith('data:') ? 'Original Photo Loaded' : roomForm.imageUrl}</span>
+                                      </div>
                                     </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRoomForm(prev => ({ ...prev, imageUrl: '' }))}
+                                      className="text-[9px] font-mono uppercase text-red-400 hover:text-red-300 font-bold cursor-pointer shrink-0 px-1.5 py-0.5 rounded border border-red-900/40"
+                                    >
+                                      Clear
+                                    </button>
                                   </div>
                                 )}
                               </div>
@@ -3630,8 +3723,8 @@ export default function App() {
                               Suite Picture 2 Source (Second Photo)
                             </label>
                             
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4.5 rounded border border-zinc-800">
-                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[120px]">
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4 rounded border border-zinc-800">
+                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[120px]">
                                 <input
                                   type="file"
                                   accept="image/*"
@@ -3642,13 +3735,14 @@ export default function App() {
                                         setRoomForm(prev => ({ ...prev, secondaryImageUrl: base64 }));
                                       });
                                     }
+                                    e.target.value = '';
                                   }}
                                   className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                   id="suite-upload-input-2"
                                 />
                                 <Upload className={`w-6 h-6 mb-2 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                                <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                                  {compressingImage ? 'COMPRESSING...' : 'UPLOAD SECOND PHOTO'}
+                                <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                                  {compressingImage ? 'UPLOADING...' : 'UPLOAD SECOND PHOTO'}
                                 </span>
                                 <span className="text-[9px] text-zinc-400 font-mono mt-1">Select JPG/PNG file from Device</span>
                               </div>
@@ -3666,17 +3760,26 @@ export default function App() {
                                 </div>
                                 
                                 {roomForm.secondaryImageUrl && (
-                                  <div className="flex items-center gap-2 bg-zinc-905/60 p-2 rounded border border-zinc-850">
-                                    <img 
-                                      src={roomForm.secondaryImageUrl} 
-                                      className="w-10 h-10 object-cover rounded border border-zinc-700 bg-zinc-950" 
-                                      alt="Preview 2" 
-                                      referrerPolicy="no-referrer"
-                                    />
-                                    <div className="overflow-hidden">
-                                      <span className="text-[9px] text-emerald-400 font-mono font-bold block uppercase tracking-wider">● Image 2 Connected</span>
-                                      <span className="text-[9px] text-zinc-400 font-mono block truncate">{roomForm.secondaryImageUrl.startsWith('data:') ? 'Base64 Loaded' : roomForm.secondaryImageUrl}</span>
+                                  <div className="flex items-center justify-between gap-2 bg-zinc-900/60 p-2 rounded border border-zinc-800">
+                                    <div className="flex items-center gap-2 overflow-hidden">
+                                      <img 
+                                        src={roomForm.secondaryImageUrl} 
+                                        className="w-10 h-10 object-cover rounded border border-zinc-700 bg-zinc-950 shrink-0" 
+                                        alt="Preview 2" 
+                                        referrerPolicy="no-referrer"
+                                      />
+                                      <div className="overflow-hidden">
+                                        <span className="text-[9px] text-emerald-400 font-mono font-bold block uppercase tracking-wider">● Image 2 Connected</span>
+                                        <span className="text-[9px] text-zinc-400 font-mono block truncate">{roomForm.secondaryImageUrl.startsWith('data:') ? 'Original Photo Loaded' : roomForm.secondaryImageUrl}</span>
+                                      </div>
                                     </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => setRoomForm(prev => ({ ...prev, secondaryImageUrl: '' }))}
+                                      className="text-[9px] font-mono uppercase text-red-400 hover:text-red-300 font-bold cursor-pointer shrink-0 px-1.5 py-0.5 rounded border border-red-900/40"
+                                    >
+                                      Clear
+                                    </button>
                                   </div>
                                 )}
                               </div>
@@ -3692,7 +3795,7 @@ export default function App() {
                           </button>
                           <button
                             onClick={() => setEditingRoomId(null)}
-                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
+                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -3759,34 +3862,76 @@ export default function App() {
                     exit={{ opacity: 0, y: -10 }}
                     className="space-y-6"
                   >
-                    <div className="flex justify-between items-center bg-zinc-900/40 p-3 rounded border border-zinc-800">
+                    <div className="flex flex-wrap justify-between items-center gap-2 bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
                       <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Lodge Image Gallery Items ({galleryItems.length})</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Controls photos circulating in the main slider. Add authentic Nepalese wilderness assets.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Photo Gallery Box – Explore Our Lodge Grounds ({galleryItems.length} Photos)</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Controls ONLY the Photo Gallery slider (&quot;Explore Our Lodge Grounds&quot;). Separate from the Discover Sauraha Highlights box.</p>
                       </div>
                       <button
                         onClick={startAddGallery}
                         className="px-3.5 py-2 bg-brass text-teal-dark hover:bg-brass-light font-bold text-xs font-mono uppercase tracking-widest rounded flex items-center gap-1.5 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5 font-bold" />
-                        Add Gallery Image
+                        Add Single With Title
                       </button>
+                    </div>
+
+                    {/* Direct Multi-Photo Upload & URL Adder for Photo Gallery */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-zinc-900/40 p-4 rounded-lg border border-zinc-800">
+                      <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-4 text-center group transition cursor-pointer relative min-h-[115px] bg-zinc-950/60">
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          onChange={(e) => {
+                            handleGalleryMultiUpload(e.target.files);
+                            e.target.value = '';
+                          }}
+                          className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                          id="gallery-multi-upload-input"
+                        />
+                        <Upload className={`w-6 h-6 mb-1.5 text-brass transition-all ${compressingImage ? 'animate-bounce' : ''}`} />
+                        <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 font-bold block">
+                          {compressingImage ? 'UPLOADING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE GALLERY PHOTOS'}
+                        </span>
+                        <span className="text-[9px] text-zinc-400 font-mono mt-1">Original quality upload (no compression) • Adds directly to Photo Gallery</span>
+                      </div>
+
+                      <div className="flex flex-col justify-center space-y-2 bg-zinc-950/60 p-4 rounded-lg border border-zinc-800">
+                        <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-semibold">Or Add Photo Gallery Image via Web URL</label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={galleryQuickUrl}
+                            onChange={(e) => setGalleryQuickUrl(e.target.value)}
+                            className="flex-1 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
+                            placeholder="https://..."
+                          />
+                          <button
+                            type="button"
+                            onClick={handleAddGalleryPhotoUrl}
+                            className="px-3 py-1.5 bg-brass hover:bg-brass-light text-teal-dark font-mono text-[10px] uppercase font-bold rounded cursor-pointer shrink-0"
+                          >
+                            Add Photo
+                          </button>
+                        </div>
+                      </div>
                     </div>
 
                     {editingGalleryId !== null ? (
                       <div className="bg-zinc-900/80 p-5 rounded border border-brass/35 space-y-4 max-w-xl">
                         <h5 className="font-bold text-brass uppercase tracking-widest font-mono text-xs">
-                          {editingGalleryId === 'new' ? '🖼️ ADD IMAGE TO SLIDER' : '✏️ EDIT IMAGE DETAILS'}
+                          {editingGalleryId === 'new' ? '🖼️ ADD IMAGE TO PHOTO GALLERY' : '✏️ EDIT PHOTO GALLERY ITEM'}
                         </h5>
                         <div className="space-y-3">
                           <div>
-                            <label className="block text-[11px] font-mono uppercase tracking-wider text-zinc-400 mb-1">Image Title / Description</label>
+                            <label className="block text-[11px] font-mono uppercase tracking-wider text-zinc-400 mb-1">Image Title / Description (Optional)</label>
                             <input
                               type="text"
                               value={galleryForm.title}
                               onChange={(e) => setGalleryForm({ ...galleryForm, title: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-850 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
-                              placeholder="e.g. Royal Bengal Tiger on Raptor River shore"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none"
+                              placeholder="e.g. Peaceful lodge garden view"
                             />
                           </div>
                           <div className="space-y-2">
@@ -3796,7 +3941,7 @@ export default function App() {
                             
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4 rounded border border-zinc-800">
                               {/* Direct File Upload */}
-                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[110px]">
+                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[110px]">
                                 <input
                                   type="file"
                                   accept="image/*"
@@ -3807,13 +3952,14 @@ export default function App() {
                                         setGalleryForm(prev => ({ ...prev, imageUrl: base64 }));
                                       });
                                     }
+                                    e.target.value = '';
                                   }}
                                   className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                   id="gallery-upload-input"
                                 />
                                 <Upload className={`w-5.5 h-5.5 mb-1.5 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                                <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                                  {compressingImage ? 'COMPRESSING...' : 'UPLOAD FROM FILE MANAGER'}
+                                <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                                  {compressingImage ? 'UPLOADING...' : 'UPLOAD FROM FILE MANAGER'}
                                 </span>
                                 <span className="text-[8px] text-zinc-400 font-mono mt-0.5">Select JPG/PNG from Device</span>
                               </div>
@@ -3826,13 +3972,13 @@ export default function App() {
                                     type="text"
                                     value={galleryForm.imageUrl}
                                     onChange={(e) => setGalleryForm({ ...galleryForm, imageUrl: e.target.value })}
-                                    className="w-full bg-zinc-900 border border-zinc-805 rounded px-2.5 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono text-xs"
+                                    className="w-full bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono text-xs"
                                     placeholder="https://..."
                                   />
                                 </div>
                                 
                                 {galleryForm.imageUrl && (
-                                  <div className="flex items-center gap-2 bg-zinc-905/60 p-1.5 rounded border border-zinc-850">
+                                  <div className="flex items-center gap-2 bg-zinc-900/60 p-1.5 rounded border border-zinc-800">
                                     <img 
                                       src={galleryForm.imageUrl} 
                                       className="w-8 h-8 object-cover rounded border border-zinc-700 bg-zinc-950" 
@@ -3841,7 +3987,7 @@ export default function App() {
                                     />
                                     <div className="overflow-hidden">
                                       <span className="text-[8px] text-emerald-400 font-mono font-bold block uppercase tracking-wider leading-none mb-0.5">● Connected</span>
-                                      <span className="text-[8px] text-zinc-400 font-mono block truncate leading-none">{galleryForm.imageUrl.startsWith('data:') ? 'Base64 Loaded' : galleryForm.imageUrl}</span>
+                                      <span className="text-[8px] text-zinc-400 font-mono block truncate leading-none">{galleryForm.imageUrl.startsWith('data:') ? 'Original Photo Loaded' : galleryForm.imageUrl}</span>
                                     </div>
                                   </div>
                                 )}
@@ -3858,7 +4004,7 @@ export default function App() {
                           </button>
                           <button
                             onClick={() => setEditingGalleryId(null)}
-                            className="px-4 py-2 bg-zinc-805 hover:bg-zinc-700 text-zinc-350 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
+                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -3869,7 +4015,7 @@ export default function App() {
                     {/* Gallery grid visualizer */}
                     <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
                       {galleryItems.map((item) => (
-                        <div key={item.id} className="bg-zinc-900/40 rounded border border-zinc-850 p-2 group flex flex-col justify-between">
+                        <div key={item.id} className="bg-zinc-900/40 rounded border border-zinc-800 p-2 group flex flex-col justify-between">
                           <div className="relative aspect-video rounded overflow-hidden bg-zinc-950 mb-2">
                             {item.imageUrl ? (
                               <img
@@ -3903,92 +4049,6 @@ export default function App() {
                           </div>
                         </div>
                       ))}
-                    </div>
-
-                    <hr className="border-zinc-800 my-4" />
-
-                    {/* Discover Sauraha Photo Box Manager */}
-                    <div className="space-y-4">
-                      <div className="flex flex-wrap justify-between items-center gap-2 bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                        <div>
-                          <h4 className="font-serif text-base font-bold text-zinc-100">Discover Sauraha Photo Box ({saurahaPhotos.length} Photos)</h4>
-                          <p className="text-[11px] text-zinc-400 font-mono">Add as many photos as you want for the Discover Sauraha sliding photo box (supports multi-file upload).</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleResetSaurahaPhotos}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                        >
-                          Reset Defaults
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-zinc-900/40 p-4 rounded-lg border border-zinc-800">
-                        <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-4 text-center group transition cursor-pointer relative min-h-[115px] bg-zinc-950/60">
-                          <input
-                            type="file"
-                            accept="image/*"
-                            multiple
-                            onChange={(e) => {
-                              handleSaurahaMultiUpload(e.target.files);
-                              e.target.value = '';
-                            }}
-                            className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                            id="sauraha-gallery-tab-upload-input"
-                          />
-                          <Upload className={`w-6 h-6 mb-1.5 text-brass transition-all ${compressingImage ? 'animate-bounce' : ''}`} />
-                          <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 font-bold block">
-                            {compressingImage ? 'COMPRESSING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE PHOTOS'}
-                          </span>
-                          <span className="text-[9px] text-zinc-400 font-mono mt-1">Select multiple JPG/PNG/WebP images at once</span>
-                        </div>
-
-                        <div className="flex flex-col justify-center space-y-2 bg-zinc-950/60 p-4 rounded-lg border border-zinc-800">
-                          <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-semibold">Or Add Photo via Web URL</label>
-                          <div className="flex gap-2">
-                            <input
-                              type="text"
-                              value={saurahaPhotoUrlInput}
-                              onChange={(e) => setSaurahaPhotoUrlInput(e.target.value)}
-                              className="flex-1 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
-                              placeholder="https://..."
-                            />
-                            <button
-                              type="button"
-                              onClick={handleAddSaurahaPhotoUrl}
-                              className="px-3 py-1.5 bg-brass hover:bg-brass-light text-teal-dark font-mono text-[10px] uppercase font-bold rounded cursor-pointer shrink-0"
-                            >
-                              Add Photo
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-                        {saurahaPhotos.map((photo, idx) => (
-                          <div key={idx} className="bg-zinc-900/50 rounded border border-zinc-800 p-2 flex flex-col justify-between group">
-                            <div className="relative aspect-video rounded overflow-hidden bg-zinc-950 mb-2">
-                              <img
-                                src={photo}
-                                alt={`Discover Sauraha ${idx + 1}`}
-                                className="w-full h-full object-cover transition duration-300 group-hover:scale-105"
-                                referrerPolicy="no-referrer"
-                              />
-                              <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-brass font-mono text-[9px] font-bold">
-                                #{idx + 1}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteSaurahaPhoto(idx)}
-                              className="w-full py-1 bg-zinc-950 hover:bg-red-950/60 text-red-400 hover:text-red-300 border border-zinc-800 rounded font-mono text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Remove
-                            </button>
-                          </div>
-                        ))}
-                      </div>
                     </div>
                   </motion.div>
                 )}
@@ -4049,7 +4109,7 @@ export default function App() {
                               Amenity Logo Image (Optional)
                             </label>
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-zinc-950 p-4 rounded border border-zinc-800">
-                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[100px]">
+                              <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-3 text-center group transition cursor-pointer relative min-h-[100px]">
                                 <input
                                   type="file"
                                   accept="image/*"
@@ -4060,13 +4120,14 @@ export default function App() {
                                         setAmenityForm(prev => ({ ...prev, logoUrl: base64 }));
                                       });
                                     }
+                                    e.target.value = '';
                                   }}
                                   className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                   id="amenity-logo-upload-input"
                                 />
                                 <Upload className={`w-5 h-5 mb-1.5 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
                                 <span className="text-[10px] font-mono uppercase tracking-widest text-zinc-200 block font-bold">
-                                  {compressingImage ? 'COMPRESSING...' : 'UPLOAD AMENITY LOGO'}
+                                  {compressingImage ? 'UPLOADING...' : 'UPLOAD AMENITY PHOTO'}
                                 </span>
                                 <span className="text-[8px] text-zinc-400 font-mono mt-0.5">Select PNG/JPG/SVG from Device</span>
                               </div>
@@ -4087,7 +4148,7 @@ export default function App() {
                                     <div className="flex items-center gap-2 overflow-hidden">
                                       <img
                                         src={amenityForm.logoUrl}
-                                        className="w-8 h-8 object-contain rounded border border-zinc-700 bg-zinc-950 p-0.5 shrink-0"
+                                        className="w-8 h-8 object-cover rounded shrink-0"
                                         alt="Amenity logo preview"
                                         referrerPolicy="no-referrer"
                                       />
@@ -4127,7 +4188,7 @@ export default function App() {
                           </button>
                           <button
                             onClick={() => setEditingAmenityId(null)}
-                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer transition"
+                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer transition"
                           >
                             Cancel
                           </button>
@@ -4138,16 +4199,16 @@ export default function App() {
                     {/* Amenities list grid */}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                       {amenities.map((amen) => (
-                        <div key={amen.id} className="bg-zinc-900/40 rounded border border-zinc-850 p-4 flex flex-col justify-between hover:border-zinc-700 transition">
+                        <div key={amen.id} className="bg-zinc-900/40 rounded border border-zinc-800 p-4 flex flex-col justify-between hover:border-zinc-700 transition">
                           <div className="space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex items-center gap-2.5">
-                                <div className="w-9 h-9 bg-zinc-850 rounded-lg border border-brass/30 flex items-center justify-center overflow-hidden shrink-0">
+                                <div className={`w-9 h-9 rounded-lg flex items-center justify-center overflow-hidden shrink-0 ${amen.logoUrl ? '' : 'bg-zinc-900 border border-brass/30'}`}>
                                   {amen.logoUrl ? (
                                     <img
                                       src={amen.logoUrl}
                                       alt={`${amen.name} logo`}
-                                      className="w-full h-full object-contain p-1"
+                                      className="w-full h-full object-cover"
                                       referrerPolicy="no-referrer"
                                     />
                                   ) : null}
@@ -4177,11 +4238,12 @@ export default function App() {
                                           item.id === amen.id ? { ...item, logoUrl: base64 } : item
                                         );
                                         setAmenities(updated);
-                                        localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
-                                        saveConfigToServer({ amenities: updated });
-                                        triggerAdminStatus(`✅ Logo updated for ${amen.name}!`);
+                                        safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
+                                        markConfigDirty();
+                                        triggerAdminStatus(`✅ Photo updated for ${amen.name}!`);
                                       });
                                     }
+                                    e.target.value = '';
                                   }}
                                 />
                               </label>
@@ -4193,8 +4255,8 @@ export default function App() {
                                       item.id === amen.id ? { ...item, logoUrl: undefined } : item
                                     );
                                     setAmenities(updated);
-                                    localStorage.setItem('safari_dynamic_amenities', JSON.stringify(updated));
-                                    saveConfigToServer({ amenities: updated });
+                                    safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
+                                    markConfigDirty();
                                     triggerAdminStatus(`🗑️ Logo cleared for ${amen.name}!`);
                                   }}
                                   className="px-2 py-1 bg-zinc-900 hover:bg-zinc-800 text-red-400 hover:text-red-300 rounded border border-zinc-800 font-mono text-[10px] uppercase font-bold cursor-pointer transition"
@@ -4250,7 +4312,7 @@ export default function App() {
                         {/* Current Preview */}
                         <div className="space-y-3">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Logo Preview</span>
-                          <div className="flex items-center justify-center p-4 bg-zinc-950 rounded-lg border border-zinc-850 h-[145px]">
+                          <div className="flex items-center justify-center p-4 bg-zinc-950 rounded-lg border border-zinc-800 h-[145px]">
                             <div className="w-24 h-24 rounded-full overflow-hidden border-2 border-brass bg-white flex items-center justify-center p-1 shadow-md">
                               <img 
                                 src={brandLogoImage} 
@@ -4266,11 +4328,11 @@ export default function App() {
                                 if (window.confirm('Reset the brand logo back to the original circular crest logo?')) {
                                   setBrandLogoImage(SAFARI_LODGE_LOGO);
                                   localStorage.removeItem('safari_dynamic_logo');
-                                  saveConfigToServer({ brandLogoImage: '' });
+                                  markConfigDirty();
                                   triggerAdminStatus('🔄 Brand logo restored to original crest!');
                                 }
                               }}
-                              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                             >
                               Reset to Default
                             </button>
@@ -4282,7 +4344,7 @@ export default function App() {
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Logo or Change Source</span>
                           
                           {/* Direct File Upload */}
-                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/50">
+                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/50">
                             <input
                               type="file"
                               accept="image/*"
@@ -4291,18 +4353,19 @@ export default function App() {
                                 if (file) {
                                   processAndSetImage(file, (base64) => {
                                     setBrandLogoImage(base64);
-                                    localStorage.setItem('safari_dynamic_logo', base64);
-                                    saveConfigToServer({ brandLogoImage: base64 });
+                                    safeSetLocalStorage('safari_dynamic_logo', base64);
+                                    markConfigDirty();
                                     triggerAdminStatus('🎉 Brand logo successfully updated!');
                                   });
                                 }
+                                e.target.value = '';
                               }}
                               className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                               id="logo-brand-upload-input"
                             />
                             <Upload className={`w-8 h-8 mb-2.5 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                              {compressingImage ? 'COMPRESSING...' : 'UPLOAD NEW LOGO BRAND'}
+                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                              {compressingImage ? 'UPLOADING...' : 'UPLOAD NEW LOGO BRAND'}
                             </span>
                             <span className="text-[9px] text-zinc-500 font-mono mt-1.5">Supports high-res PNG, JPG, or transparent SVGs</span>
                           </div>
@@ -4320,7 +4383,7 @@ export default function App() {
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-zinc-900/40 p-6 rounded-lg border border-zinc-800">
                         <div className="space-y-3">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Owner Photo</span>
-                          <div className="flex items-center justify-center bg-zinc-950 rounded-lg border border-zinc-850 h-[145px] overflow-hidden">
+                          <div className="flex items-center justify-center bg-zinc-950 rounded-lg border border-zinc-800 h-[145px] overflow-hidden">
                             {ownerPhotoImage ? (
                               <img
                                 src={ownerPhotoImage}
@@ -4328,7 +4391,9 @@ export default function App() {
                                 className="w-full h-full object-cover object-top"
                                 referrerPolicy="no-referrer"
                               />
-                            ) : null}
+                            ) : (
+                              <span className="text-[11px] font-mono text-zinc-500">No owner photo uploaded</span>
+                            )}
                           </div>
                           <div>
                             <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 mb-1 font-semibold">Owner Name</label>
@@ -4338,30 +4403,47 @@ export default function App() {
                               onChange={(e) => {
                                 setOwnerName(e.target.value);
                                 localStorage.setItem('safari_dynamic_owner_name', e.target.value);
-                                saveConfigToServer({ ownerName: e.target.value });
+                                markConfigDirty();
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="Enter hotel owner name"
                             />
                           </div>
-                          <button
-                            onClick={() => {
-                              setOwnerPhotoImage('');
-                              localStorage.removeItem('safari_dynamic_owner_photo');
-                              setOwnerName(DEFAULT_OWNER_NAME);
-                              localStorage.removeItem('safari_dynamic_owner_name');
-                              saveConfigToServer({ ownerPhotoImage: '', ownerName: DEFAULT_OWNER_NAME });
-                              triggerAdminStatus('🔄 Owner photo cleared and name restored to default!');
-                            }}
-                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                          >
-                            Reset to Default
-                          </button>
+                          <div className="flex flex-wrap gap-2">
+                            {ownerPhotoImage && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setOwnerPhotoImage('');
+                                  localStorage.removeItem('safari_dynamic_owner_photo');
+                                  markConfigDirty();
+                                  triggerAdminStatus('🗑️ Owner photo removed!');
+                                }}
+                                className="px-3 py-1.5 bg-red-950/60 hover:bg-red-900/70 text-red-200 border border-red-800/50 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                              >
+                                Remove Photo
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOwnerPhotoImage('');
+                                localStorage.removeItem('safari_dynamic_owner_photo');
+                                setOwnerName(DEFAULT_OWNER_NAME);
+                                localStorage.removeItem('safari_dynamic_owner_name');
+                                markConfigDirty();
+                                triggerAdminStatus('🔄 Owner photo cleared and name restored to default!');
+                              }}
+                              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                            >
+                              Reset to Default
+                            </button>
+                          </div>
                         </div>
 
                         <div className="space-y-4">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Owner Photo</span>
-                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/50">
+                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/50">
                             <input
                               type="file"
                               accept="image/*"
@@ -4370,18 +4452,19 @@ export default function App() {
                                 if (file) {
                                   processAndSetImage(file, (base64) => {
                                     setOwnerPhotoImage(base64);
-                                    localStorage.setItem('safari_dynamic_owner_photo', base64);
-                                    saveConfigToServer({ ownerPhotoImage: base64 });
+                                    safeSetLocalStorage('safari_dynamic_owner_photo', base64);
+                                    markConfigDirty();
                                     triggerAdminStatus('🎉 Owner photo updated!');
                                   });
                                 }
+                                e.target.value = '';
                               }}
                               className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                               id="owner-photo-upload-input"
                             />
                             <Upload className={`w-8 h-8 mb-2.5 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                              {compressingImage ? 'COMPRESSING...' : 'UPLOAD OWNER PHOTO'}
+                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                              {compressingImage ? 'UPLOADING...' : 'UPLOAD OWNER PHOTO'}
                             </span>
                             <span className="text-[9px] text-zinc-500 font-mono mt-1.5">Supports JPG, PNG, or WebP portraits</span>
                           </div>
@@ -4401,10 +4484,10 @@ export default function App() {
                           onClick={() => {
                             setDiningPhotos(DEFAULT_DINING_PHOTOS);
                             localStorage.removeItem('safari_dynamic_dining_photos');
-                            saveConfigToServer({ diningPhotos: DEFAULT_DINING_PHOTOS });
-                            triggerAdminStatus('🔄 Dining area photos restored to defaults!');
+                            markConfigDirty();
+                            triggerAdminStatus('🔄 Dining area photos cleared!');
                           }}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                         >
                           Reset Dining Photos
                         </button>
@@ -4413,10 +4496,30 @@ export default function App() {
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-zinc-900/40 p-5 rounded-lg border border-zinc-800">
                         {diningPhotos.map((photo, dIdx) => (
                           <div key={dIdx} className="space-y-2.5 bg-zinc-950 p-3 rounded border border-zinc-800">
-                            <span className="text-[10px] font-mono uppercase tracking-wider text-brass font-bold block">
-                              Dining Photo {dIdx + 1}
-                            </span>
-                            <div className="h-28 rounded overflow-hidden border border-zinc-800 bg-zinc-900">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-mono uppercase tracking-wider text-brass font-bold block">
+                                Dining Photo {dIdx + 1}
+                              </span>
+                              {photo && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDiningPhotos(prev => {
+                                      const next = [...prev];
+                                      next[dIdx] = '';
+                                      safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
+                                      return next;
+                                    });
+                                    markConfigDirty();
+                                    triggerAdminStatus(`🗑️ Dining photo ${dIdx + 1} removed!`);
+                                  }}
+                                  className="text-[9px] font-mono uppercase text-red-400 hover:text-red-300 font-bold cursor-pointer"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+                            <div className="h-28 rounded overflow-hidden border border-zinc-800 bg-zinc-900 flex items-center justify-center">
                               {photo ? (
                                 <img
                                   src={photo}
@@ -4424,7 +4527,9 @@ export default function App() {
                                   className="w-full h-full object-cover"
                                   referrerPolicy="no-referrer"
                                 />
-                              ) : null}
+                              ) : (
+                                <span className="text-[10px] font-mono text-zinc-500">Empty slot</span>
+                              )}
                             </div>
                             <label className="block w-full text-center py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-[10px] uppercase font-bold rounded cursor-pointer transition">
                               Upload Photo {dIdx + 1}
@@ -4439,33 +4544,50 @@ export default function App() {
                                       setDiningPhotos(prev => {
                                         const next = [...prev];
                                         next[dIdx] = base64;
-                                        localStorage.setItem('safari_dynamic_dining_photos', JSON.stringify(next));
-                                        saveConfigToServer({ diningPhotos: next });
+                                        safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
                                         return next;
                                       });
+                                      markConfigDirty();
                                     });
                                   }
+                                  e.target.value = '';
                                 }}
                               />
                             </label>
+                            <input
+                              type="text"
+                              value={photo.startsWith('data:') ? '' : photo}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setDiningPhotos(prev => {
+                                  const next = [...prev];
+                                  next[dIdx] = val;
+                                  safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
+                                  return next;
+                                });
+                                markConfigDirty();
+                              }}
+                              className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-[10px]"
+                              placeholder="Or paste photo URL..."
+                            />
                           </div>
                         ))}
                       </div>
                     </div>
 
-                    {/* Discover Sauraha Photo Box (Unlimited Photos) */}
+                    {/* Highlights Section Photo Box (Discover Sauraha) */}
                     <div className="space-y-4">
                       <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <h4 className="font-serif text-base font-bold text-zinc-100">Discover Sauraha Photo Box ({saurahaPhotos.length} Photos)</h4>
-                          <p className="text-[11px] text-zinc-400 font-mono">Upload as many photos as you like for the sliding photo box below the Discover Sauraha guide.</p>
+                          <h4 className="font-serif text-base font-bold text-zinc-100">Highlights Photo Box – Discover Sauraha ({saurahaPhotos.length} Photos)</h4>
+                          <p className="text-[11px] text-zinc-400 font-mono">Controls ONLY the Highlights section photo box (&quot;Discover Sauraha&quot;). Separate from the Photo Gallery tab.</p>
                         </div>
                         <button
                           type="button"
                           onClick={handleResetSaurahaPhotos}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                         >
-                          Reset Sauraha Photos
+                          Reset Highlights Photos
                         </button>
                       </div>
 
@@ -4485,9 +4607,9 @@ export default function App() {
                             />
                             <Upload className={`w-6 h-6 mb-1.5 text-brass transition-all ${compressingImage ? 'animate-bounce' : ''}`} />
                             <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 font-bold block">
-                              {compressingImage ? 'COMPRESSING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE PHOTOS'}
+                              {compressingImage ? 'UPLOADING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE PHOTOS'}
                             </span>
-                            <span className="text-[9px] text-zinc-400 font-mono mt-1">Select multiple JPG/PNG/WebP images at once</span>
+                            <span className="text-[9px] text-zinc-400 font-mono mt-1">Original quality upload (no compression) • Highlights Box only</span>
                           </div>
 
                           <div className="flex flex-col justify-center space-y-2 bg-zinc-950/60 p-4 rounded-lg border border-zinc-800">
@@ -4562,16 +4684,30 @@ export default function App() {
                         <div className="space-y-2">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Video Preview</span>
                           <div className="rounded-lg overflow-hidden border border-zinc-800 aspect-video bg-zinc-950 flex items-center justify-center">
-                            {updatesVideoUrl ? (
-                              <video
-                                key={updatesVideoUrl}
-                                src={updatesVideoUrl}
-                                controls
-                                playsInline
-                                preload="metadata"
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
+                            {updatesVideoUrl ? (() => {
+                              const tourMedia = resolveHeroVideoMedia(updatesVideoUrl);
+                              if (tourMedia.isYoutube) {
+                                return (
+                                  <iframe
+                                    key={tourMedia.src}
+                                    src={tourMedia.src}
+                                    title="Tour Video Preview"
+                                    allow="autoplay; encrypted-media"
+                                    className="w-full h-full border-0"
+                                  />
+                                );
+                              }
+                              return (
+                                <video
+                                  key={tourMedia.src}
+                                  src={tourMedia.src}
+                                  controls
+                                  playsInline
+                                  preload="metadata"
+                                  className="w-full h-full object-cover"
+                                />
+                              );
+                            })() : (
                               <span className="text-[11px] font-mono text-zinc-500 px-4 text-center">No video uploaded yet</span>
                             )}
                           </div>
@@ -4579,7 +4715,7 @@ export default function App() {
 
                         <div className="space-y-3">
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Video from Device</span>
-                          <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/60">
+                          <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[125px] bg-zinc-950/60">
                             <input
                               type="file"
                               accept="video/mp4,video/webm,video/quicktime,video/*"
@@ -4598,6 +4734,30 @@ export default function App() {
                               {uploadingUpdatesVideo ? 'SAVING VIDEO...' : 'UPLOAD VIDEO FROM DEVICE'}
                             </span>
                             <span className="text-[9px] text-zinc-400 font-mono mt-1.5">Supports MP4, WebM, MOV video files</span>
+                          </div>
+                          <div className="space-y-1">
+                            <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-medium">Or paste direct video URL (MP4 / WebM / YouTube):</label>
+                            <input
+                              type="text"
+                              value={updatesVideoUrl.startsWith('blob:') ? '' : updatesVideoUrl}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (updatesVideoBlobUrlRef.current) {
+                                  URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+                                  updatesVideoBlobUrlRef.current = null;
+                                }
+                                setUpdatesVideoUrl(val);
+                                if (val.trim()) {
+                                  localStorage.setItem('safari_dynamic_updates_video', val.trim());
+                                } else {
+                                  localStorage.removeItem('safari_dynamic_updates_video');
+                                }
+                                markConfigDirty();
+                                clearUpdatesVideoFromIDB().catch(() => {});
+                              }}
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
+                              placeholder="https://example.com/hotel-tour.mp4 or YouTube link"
+                            />
                           </div>
                         </div>
                       </div>
@@ -4619,7 +4779,7 @@ export default function App() {
                             onChange={(e) => {
                               setGmailEnquiryTarget(e.target.value);
                               localStorage.setItem('safari_enquiry_gmail', e.target.value);
-                              saveConfigToServer({ gmailEnquiryTarget: e.target.value });
+                              markConfigDirty();
                             }}
                             className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                             placeholder="e.g. safarilodgechitwan@gmail.com"
@@ -4715,11 +4875,11 @@ export default function App() {
                                 await handleClearHeroVideo();
                                 setHeroBgImage('');
                                 localStorage.removeItem('safari_dynamic_hero_bg');
-                                saveConfigToServer({ heroBgImage: '', heroBgVideo: '' });
+                                markConfigDirty();
                                 triggerAdminStatus('🔄 Hero background cleared!');
                               }
                             }}
-                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                           >
                             Reset to Default
                           </button>
@@ -4762,29 +4922,24 @@ export default function App() {
                               <input
                                 type="text"
                                 value={heroBgVideo.startsWith('blob:') ? '' : heroBgVideo}
-                                onChange={async (e) => {
+                                onChange={(e) => {
                                   const val = e.target.value;
                                   if (heroVideoBlobUrlRef.current) {
                                     URL.revokeObjectURL(heroVideoBlobUrlRef.current);
                                     heroVideoBlobUrlRef.current = null;
                                   }
-                                  try {
-                                    await clearHeroVideoFromIDB();
-                                  } catch (err) {
-                                    console.error(err);
-                                  }
                                   setHeroBgVideo(val);
                                   if (val.trim()) {
                                     localStorage.setItem('safari_dynamic_hero_video', val.trim());
                                     localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
-                                    saveConfigToServer({ heroBgVideo: val.trim() });
                                   } else {
                                     localStorage.removeItem('safari_dynamic_hero_video');
                                     localStorage.removeItem('safari_dynamic_hero_video_mode');
-                                    saveConfigToServer({ heroBgVideo: '' });
                                   }
+                                  markConfigDirty();
+                                  clearHeroVideoFromIDB().catch(() => {});
                                 }}
-                                className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-700 focus:border-brass focus:outline-none font-mono text-xs"
+                                className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
                                 placeholder="https://example.com/safari-hero.mp4"
                               />
                             </div>
@@ -4796,7 +4951,7 @@ export default function App() {
                           <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Or Upload Hero Background Image (Fallback)</span>
                           
                           {/* Direct File Upload */}
-                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-750 hover:border-brass/50 rounded-lg p-4 text-center group transition cursor-pointer relative min-h-[115px] bg-zinc-950/50">
+                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-4 text-center group transition cursor-pointer relative min-h-[115px] bg-zinc-950/50">
                             <input
                               type="file"
                               accept="image/*"
@@ -4805,20 +4960,21 @@ export default function App() {
                                 if (file) {
                                   processAndSetImage(file, (base64) => {
                                     setHeroBgImage(base64);
-                                    localStorage.setItem('safari_dynamic_hero_bg', base64);
-                                    saveConfigToServer({ heroBgImage: base64 });
+                                    safeSetLocalStorage('safari_dynamic_hero_bg', base64);
+                                    markConfigDirty();
                                     triggerAdminStatus('🎉 Hero background image updated from computer!');
                                   });
                                 }
+                                e.target.value = '';
                               }}
                               className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                               id="hero-banner-upload-input"
                             />
                             <Upload className={`w-7 h-7 mb-2 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                            <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-10 block font-bold">
-                              {compressingImage ? 'COMPRESSING...' : 'UPLOAD BACKGROUND IMAGE'}
+                            <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                              {compressingImage ? 'UPLOADING...' : 'UPLOAD BACKGROUND IMAGE'}
                             </span>
-                            <span className="text-[9px] text-zinc-500 font-mono mt-1">cPanel friendly dynamic base64 auto-compressor</span>
+                            <span className="text-[9px] text-zinc-500 font-mono mt-1">Original quality upload (no compression)</span>
                           </div>
 
                           {/* Paste Web Address */}
@@ -4830,13 +4986,15 @@ export default function App() {
                                 value={heroBgImage.startsWith('data:') ? '' : heroBgImage}
                                 onChange={(e) => {
                                   const val = e.target.value;
-                                  if (val) {
-                                    setHeroBgImage(val);
+                                  setHeroBgImage(val);
+                                  if (val.trim()) {
                                     localStorage.setItem('safari_dynamic_hero_bg', val);
-                                    saveConfigToServer({ heroBgImage: val });
+                                  } else {
+                                    localStorage.removeItem('safari_dynamic_hero_bg');
                                   }
+                                  markConfigDirty();
                                 }}
-                                className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-700 focus:border-brass focus:outline-none font-mono text-xs"
+                                className="flex-1 bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
                                 placeholder="https://..."
                               />
                               {heroBgImage && !heroBgImage.startsWith('data:') && (
@@ -4845,10 +5003,10 @@ export default function App() {
                                   onClick={() => {
                                     setHeroBgImage('');
                                     localStorage.removeItem('safari_dynamic_hero_bg');
-                                    saveConfigToServer({ heroBgImage: '' });
+                                    markConfigDirty();
                                     triggerAdminStatus('🔄 Image URL cleared!');
                                   }}
-                                  className="px-2.5 py-1 bg-zinc-850 hover:bg-zinc-800 text-zinc-350 hover:text-white rounded text-xs font-mono shrink-0 cursor-pointer"
+                                  className="px-2.5 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white rounded text-xs font-mono shrink-0 cursor-pointer"
                                 >
                                   Clear
                                 </button>
@@ -4879,7 +5037,7 @@ export default function App() {
                               onChange={(e) => {
                                 setInstagramUrl(e.target.value);
                                 localStorage.setItem('safari_social_instagram', e.target.value);
-                                saveConfigToServer({ instagramUrl: e.target.value });
+                                markConfigDirty();
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://instagram.com/yourlodgename"
@@ -4894,7 +5052,7 @@ export default function App() {
                               onChange={(e) => {
                                 setFacebookUrl(e.target.value);
                                 localStorage.setItem('safari_social_facebook', e.target.value);
-                                saveConfigToServer({ facebookUrl: e.target.value });
+                                markConfigDirty();
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://facebook.com/yourlodgename"
@@ -4909,7 +5067,7 @@ export default function App() {
                               onChange={(e) => {
                                 setTiktokUrl(e.target.value);
                                 localStorage.setItem('safari_social_tiktok', e.target.value);
-                                saveConfigToServer({ tiktokUrl: e.target.value });
+                                markConfigDirty();
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. https://tiktok.com/@yourlodgename"
@@ -4924,7 +5082,7 @@ export default function App() {
                               onChange={(e) => {
                                 setWhatsappPhone(e.target.value);
                                 localStorage.setItem('safari_social_whatsapp', e.target.value);
-                                saveConfigToServer({ whatsappPhone: e.target.value });
+                                markConfigDirty();
                               }}
                               className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
                               placeholder="e.g. 9779700863273"
@@ -4944,15 +5102,10 @@ export default function App() {
                               localStorage.removeItem('safari_social_facebook');
                               localStorage.removeItem('safari_social_tiktok');
                               localStorage.removeItem('safari_social_whatsapp');
-                              saveConfigToServer({
-                                instagramUrl: 'https://instagram.com',
-                                facebookUrl: 'https://facebook.com',
-                                tiktokUrl: 'https://tiktok.com',
-                                whatsappPhone: '9779700863273'
-                              });
+                              markConfigDirty();
                               triggerAdminStatus('🔄 Social coordinates reset to defaults!');
                             }}
-                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-750 text-zinc-400 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                            className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                           >
                             Reset Socials to Defaults
                           </button>
@@ -4996,7 +5149,7 @@ export default function App() {
                               type="text"
                               value={testimonialForm.name}
                               onChange={(e) => setTestimonialForm({ ...testimonialForm, name: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-650 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none"
                               placeholder="e.g. Abhishek Shrestha"
                             />
                           </div>
@@ -5006,7 +5159,7 @@ export default function App() {
                               type="text"
                               value={testimonialForm.origin}
                               onChange={(e) => setTestimonialForm({ ...testimonialForm, origin: e.target.value })}
-                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-650 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none"
                               placeholder="e.g. Kathmandu, Nepal"
                             />
                           </div>
@@ -5015,7 +5168,7 @@ export default function App() {
                             <select
                               value={testimonialForm.rating}
                               onChange={(e) => setTestimonialForm({ ...testimonialForm, rating: Number(e.target.value) })}
-                              className="w-full bg-zinc-950 border border-zinc-805 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 focus:border-brass focus:outline-none font-mono"
                             >
                               <option value={5}>⭐⭐⭐⭐⭐ (5 Stars)</option>
                               <option value={4}>⭐⭐⭐⭐ (4 Stars)</option>
@@ -5040,7 +5193,7 @@ export default function App() {
                               value={testimonialForm.comment}
                               onChange={(e) => setTestimonialForm({ ...testimonialForm, comment: e.target.value })}
                               rows={3}
-                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-650 focus:border-brass focus:outline-none"
+                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none"
                               placeholder="Write the guest review here..."
                             />
                           </div>
@@ -5054,7 +5207,7 @@ export default function App() {
                           </button>
                           <button
                             onClick={() => setEditingTestimonialId(null)}
-                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-350 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
+                            className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs uppercase font-mono tracking-wider rounded cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -5103,7 +5256,7 @@ export default function App() {
                                   deleteTestimonial(test.id);
                                 }
                               }}
-                              className="text-xs text-red-400 hover:text-red-300 font-bold flex items-center gap-1 transition-colors cursor-pointer boder-none bg-transparent ml-auto"
+                              className="text-xs text-red-400 hover:text-red-300 font-bold flex items-center gap-1 transition-colors cursor-pointer border-none bg-transparent ml-auto"
                             >
                               <Trash2 className="w-3 h-3" />
                               Delete
@@ -5115,50 +5268,102 @@ export default function App() {
                   </motion.div>
                 )}
 
-                {adminTab === 'backup' && (
+                {adminTab === 'leads' && (
                   <motion.div
-                    key="backup"
+                    key="leads"
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -10 }}
-                    className="max-w-xl mx-auto space-y-8 py-4"
+                    className="space-y-6"
                   >
-                    <div className="bg-zinc-900/60 p-6 rounded border border-zinc-800 space-y-4">
-                      <div className="flex items-center gap-2.5 text-brass">
-                        <Download className="w-5 h-5" />
-                        <h4 className="font-serif text-base font-bold">Download Lodge Database Backup</h4>
+                    <div className="flex flex-wrap justify-between items-center gap-2 bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
+                      <div>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">
+                          Device Bookings ({activeBookings.length}) &amp; Contact Enquiries ({enquiries.length})
+                        </h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">
+                          Reservations and contact messages submitted on this browser.
+                        </p>
                       </div>
-                      <p className="text-xs text-zinc-400 leading-relaxed font-mono">
-                        Download current customized suites, prices, description arrays, guest bookings, and lead enquiries as a single clean configuration JSON file. Excellent for backups, migration, or cold deployments.
-                      </p>
-                      <button
-                        onClick={downloadBackupBytes}
-                        className="w-full py-2.5 bg-zinc-800 hover:bg-brass text-zinc-100 hover:text-teal-dark font-mono font-bold text-xs uppercase tracking-widest rounded border border-brass/50 transition cursor-pointer"
-                      >
-                        Download config.json
-                      </button>
+                      {(activeBookings.length > 0 || enquiries.length > 0) && (
+                        <button
+                          type="button"
+                          onClick={clearAllLeads}
+                          className="px-3 py-1.5 bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-800/60 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Clear All Leads
+                        </button>
+                      )}
                     </div>
 
-                    <div className="bg-zinc-900/60 p-6 rounded border border-zinc-800 space-y-4">
-                      <div className="flex items-center gap-2.5 text-brass">
-                        <Upload className="w-5 h-5" />
-                        <h4 className="font-serif text-base font-bold">Bulk Restore config.json Backup</h4>
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                      {/* Bookings Column */}
+                      <div className="space-y-3">
+                        <h5 className="font-mono text-xs uppercase tracking-widest text-brass font-bold">
+                          Room Reservations ({activeBookings.length})
+                        </h5>
+                        {activeBookings.length === 0 ? (
+                          <div className="bg-zinc-900/40 border border-zinc-800 rounded-lg p-6 text-center text-xs font-mono text-zinc-500">
+                            No room bookings recorded on this device yet.
+                          </div>
+                        ) : (
+                          activeBookings.map((b) => (
+                            <div key={b.id} className="bg-zinc-900/50 border border-zinc-800 rounded-lg p-4 space-y-2">
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <h6 className="font-serif font-bold text-zinc-100 text-sm">{b.guestName}</h6>
+                                  <p className="text-[11px] font-mono text-brass">{b.roomName} • Rs {b.pricingNpr.toLocaleString('en-NP')}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteBooking(b.id)}
+                                  className="text-[10px] font-mono text-red-400 hover:text-red-300 font-bold cursor-pointer flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              </div>
+                              <div className="text-[11px] font-mono text-zinc-400 space-y-0.5">
+                                <p>Contact: {b.contactValue}</p>
+                                <p>Dates: {b.checkIn} → {b.checkOut} ({b.guestsCount} guests)</p>
+                                {b.message && <p className="text-zinc-300 italic pt-1">&quot;{b.message}&quot;</p>}
+                              </div>
+                            </div>
+                          ))
+                        )}
                       </div>
-                      <p className="text-xs text-zinc-400 leading-relaxed font-mono">
-                        Select a previously exported safari database file (.json) to bulk restore database tables (rooms, gallery, active leads) immediately on this terminal device.
-                      </p>
-                      <div className="relative border border-dashed border-zinc-800 hover:border-brass/50 rounded p-6 text-center cursor-pointer transition bg-zinc-950">
-                        <input
-                          type="file"
-                          accept=".json"
-                          onChange={handleJSONUpload}
-                          className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                          title="Choose a backup config.json file"
-                        />
-                        <div className="space-y-1.5 font-mono text-xs">
-                          <p className="text-brass font-bold">Click to choose config.json backup file</p>
-                          <p className="text-[10px] text-zinc-500">Restores all dynamic state variables instantly</p>
-                        </div>
+
+                      {/* Enquiries Column */}
+                      <div className="space-y-3">
+                        <h5 className="font-mono text-xs uppercase tracking-widest text-brass font-bold">
+                          Contact Form Enquiries ({enquiries.length})
+                        </h5>
+                        {enquiries.length === 0 ? (
+                          <div className="bg-zinc-900/40 border border-zinc-800 rounded-lg p-6 text-center text-xs font-mono text-zinc-500">
+                            No contact enquiries recorded on this device yet.
+                          </div>
+                        ) : (
+                          enquiries.map((enq) => (
+                            <div key={enq.id} className="bg-zinc-900/50 border border-zinc-800 rounded-lg p-4 space-y-2">
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <h6 className="font-serif font-bold text-zinc-100 text-sm">{enq.name}</h6>
+                                  <p className="text-[11px] font-mono text-brass">{enq.email}</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteEnquiry(enq.id)}
+                                  className="text-[10px] font-mono text-red-400 hover:text-red-300 font-bold cursor-pointer flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  Delete
+                                </button>
+                              </div>
+                              <p className="text-xs text-zinc-300 leading-relaxed">{enq.message}</p>
+                            </div>
+                          ))
+                        )}
                       </div>
                     </div>
                   </motion.div>

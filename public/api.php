@@ -55,82 +55,68 @@ function respond($status, $data) {
     exit;
 }
 
-if ($action === 'get_config') {
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+if ($method === 'GET') {
     if (!file_exists($configFile)) {
-        respond(200, ['ok' => true, 'config' => new stdClass()]);
+        if ($action === 'get_config') {
+            respond(200, ['ok' => true, 'config' => new stdClass()]);
+        }
+        respond(200, new stdClass());
     }
-    $raw = file_get_contents($configFile);
+
+    $raw = @file_get_contents($configFile);
+    if ($raw === false) {
+        respond(500, ['ok' => false, 'error' => 'Unable to read site_config.json']);
+    }
+
     $decoded = json_decode($raw, true);
-    if (!is_array($decoded)) {
-        $decoded = [];
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($decoded)) {
+        $empty = new stdClass();
+        respond(200, $action === 'get_config' ? ['ok' => true, 'config' => $empty] : $empty);
     }
-    respond(200, ['ok' => true, 'config' => $decoded]);
+
+    $output = empty($decoded) ? new stdClass() : $decoded;
+    if ($action === 'get_config') {
+        respond(200, ['ok' => true, 'config' => $output]);
+    }
+    respond(200, $output);
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'save_config') {
-    $rawInput = file_get_contents('php://input');
-    $payload = json_decode($rawInput, true);
-    if (!is_array($payload)) {
-        respond(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+if ($method === 'POST' && $action === 'upload') {
+    $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+    if ($contentLength > 0 && empty($_FILES) && empty($_POST)) {
+        $postMax = ini_get('post_max_size') ?: 'server limit';
+        respond(413, ['ok' => false, 'error' => "File exceeds server PHP post_max_size ({$postMax})"]);
     }
 
-    $existing = [];
-    if (file_exists($configFile)) {
-        $prev = json_decode(file_get_contents($configFile), true);
-        if (is_array($prev)) {
-            $existing = $prev;
+    if (!isset($_FILES['file'])) {
+        respond(400, ['ok' => false, 'error' => 'No file received by server']);
+    }
+
+    $uploadError = $_FILES['file']['error'];
+    if ($uploadError !== UPLOAD_ERR_OK) {
+        if ($uploadError === UPLOAD_ERR_INI_SIZE || $uploadError === UPLOAD_ERR_FORM_SIZE) {
+            $uploadMax = ini_get('upload_max_filesize') ?: 'server limit';
+            respond(413, ['ok' => false, 'error' => "File exceeds server PHP upload_max_filesize ({$uploadMax})"]);
         }
+        respond(400, ['ok' => false, 'error' => 'File upload failed (error code ' . (int)$uploadError . ')']);
     }
 
-    $allowedKeys = [
-        'rooms',
-        'galleryItems',
-        'amenities',
-        'testimonials',
-        'heroBgImage',
-        'heroBgVideo',
-        'updatesVideoUrl',
-        'brandLogoImage',
-        'ownerPhotoImage',
-        'ownerName',
-        'diningPhotos',
-        'saurahaPhotos',
-        'instagramUrl',
-        'facebookUrl',
-        'tiktokUrl',
-        'whatsappPhone',
-        'gmailEnquiryTarget'
-    ];
-
-    foreach ($allowedKeys as $key) {
-        if (array_key_exists($key, $payload)) {
-            $existing[$key] = $payload[$key];
-        }
-    }
-
-    $encoded = json_encode($existing, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-    if ($encoded === false || file_put_contents($configFile, $encoded, LOCK_EX) === false) {
-        respond(500, ['ok' => false, 'error' => 'Unable to write site_config.json']);
-    }
-
-    respond(200, ['ok' => true]);
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'upload') {
-    if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
-        respond(400, ['ok' => false, 'error' => 'No valid file uploaded']);
-    }
-
-    if (!is_dir($uploadsDir) && !mkdir($uploadsDir, 0755, true)) {
+    if (!is_dir($uploadsDir) && !@mkdir($uploadsDir, 0755, true)) {
         respond(500, ['ok' => false, 'error' => 'Unable to create uploads directory']);
+    }
+
+    if (!is_writable($uploadsDir)) {
+        respond(500, ['ok' => false, 'error' => 'Uploads directory is not writable (check cPanel permissions)']);
     }
 
     $originalName = basename($_FILES['file']['name']);
     $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-    $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'mp4', 'webm', 'mov', 'm4v', 'ogg'];
+    $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif', 'jfif', 'mp4', 'webm', 'mov', 'm4v', 'ogg'];
 
     if (!in_array($ext, $allowedExts, true)) {
-        respond(400, ['ok' => false, 'error' => 'Unsupported file extension']);
+        respond(400, ['ok' => false, 'error' => 'Unsupported file extension: .' . $ext]);
     }
 
     $baseName = preg_replace('/[^a-zA-Z0-9_-]/', '_', pathinfo($originalName, PATHINFO_FILENAME));
@@ -138,11 +124,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'upload') {
     $finalName = date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '_' . $baseName . '.' . $ext;
     $targetPath = $uploadsDir . '/' . $finalName;
 
-    if (!move_uploaded_file($_FILES['file']['tmp_name'], $targetPath)) {
-        respond(500, ['ok' => false, 'error' => 'Failed to store uploaded file']);
+    if (!is_uploaded_file($_FILES['file']['tmp_name']) || !@move_uploaded_file($_FILES['file']['tmp_name'], $targetPath)) {
+        respond(500, ['ok' => false, 'error' => 'Failed to move uploaded file into uploads/']);
     }
 
     respond(200, ['ok' => true, 'url' => './uploads/' . $finalName]);
 }
 
-respond(400, ['ok' => false, 'error' => 'Unsupported action']);
+if ($method === 'POST') {
+    $rawInput = file_get_contents('php://input');
+    if ($rawInput === false || trim($rawInput) === '') {
+        respond(400, ['ok' => false, 'error' => 'Empty JSON payload']);
+    }
+
+    $payload = json_decode($rawInput, true);
+    if (json_last_error() !== JSON_ERROR_NONE || !is_array($payload)) {
+        respond(400, ['ok' => false, 'error' => 'Invalid JSON payload']);
+    }
+
+    if (file_exists($configFile) && !is_writable($configFile)) {
+        respond(500, ['ok' => false, 'error' => 'site_config.json is not writable']);
+    }
+
+    if (!file_exists($configFile) && !is_writable(__DIR__)) {
+        respond(500, ['ok' => false, 'error' => 'Directory permissions do not allow writing site_config.json']);
+    }
+
+    $encoded = json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+    if ($encoded === false || @file_put_contents($configFile, $encoded . "\n", LOCK_EX) === false) {
+        respond(500, ['ok' => false, 'error' => 'Unable to write site_config.json']);
+    }
+
+    respond(200, ['ok' => true]);
+}
+
+respond(405, ['ok' => false, 'error' => 'Method not allowed']);
