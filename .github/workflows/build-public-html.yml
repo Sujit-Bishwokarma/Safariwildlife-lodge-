@@ -38,11 +38,7 @@ jobs:
           test -f dist/site_config.json
           test -f dist/.htaccess
           test -f dist/.user.ini
-          test -f dist/logo.jpg
-          test -f dist/favicon.ico
-          test -f dist/favicon-48x48.png
-          test -f dist/logo-512x512.png
-          test -f dist/site.webmanifest
+          test -f dist/logo.png
           test -f dist/robots.txt
           test -f dist/llms.txt
           test -f dist/sitemap.xml

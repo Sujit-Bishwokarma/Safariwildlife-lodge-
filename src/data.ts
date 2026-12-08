@@ -1,6 +1,6 @@
 import { Room, Amenity, GalleryItem, Testimonial } from './types';
 
-const SAFARI_LODGE_LOGO = './logo.jpg';
+const SAFARI_LODGE_LOGO = './logo.png';
 
 export { SAFARI_LODGE_LOGO };
 

@@ -261,7 +261,6 @@ if ($method === 'POST' && $action === 'send_booking') {
     };
 
     $to = 'info@safariwildlifecamp.com.np';
-    $bookingId = $cleanLine($payload['bookingId'] ?? ('RES-' . time()));
     $guestName = $cleanLine($payload['guestName'] ?? 'Guest');
     $contactValue = $cleanLine($payload['contactValue'] ?? '');
     $checkIn = $cleanLine($payload['checkIn'] ?? '');
@@ -271,11 +270,10 @@ if ($method === 'POST' && $action === 'send_booking') {
     $totalPricing = $cleanLine($payload['totalPricing'] ?? '');
     $message = trim((string)($payload['message'] ?? ''));
 
-    $subject = "New Room Booking: {$roomName} - {$guestName} ({$bookingId})";
+    $subject = "New Room Booking: {$roomName} - {$guestName}";
     $bodyLines = [
         "New reservation received from Safari Wildlife Lodge & Camp website:",
         "",
-        "Booking Reference: {$bookingId}",
         "Guest Name: {$guestName}",
         "Phone / Email: {$contactValue}",
         "Room: {$roomName}",
@@ -283,9 +281,7 @@ if ($method === 'POST' && $action === 'send_booking') {
         "Check-out: {$checkOut}",
         "Number of Guests: {$guestsCount}",
         "Estimated Total: {$totalPricing}",
-        "Message: " . ($message !== '' ? $message : 'None'),
-        "",
-        "Sent automatically from Safari Wildlife Lodge & Camp booking form."
+        "Message: " . ($message !== '' ? $message : 'None')
     ];
     $body = implode("\r\n", $bodyLines);
 

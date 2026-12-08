@@ -676,6 +676,9 @@ export default function App() {
   const [brandLogoImage, setBrandLogoImage] = useState<string>(() => {
     const saved = localStorage.getItem('safari_dynamic_logo');
     if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && saved !== '[object Object]') {
+      if (saved === './logo.jpg' || saved === '/logo.jpg') {
+        return SAFARI_LODGE_LOGO;
+      }
       const isStale = saved.includes('localhost:') || 
                       saved.includes('127.0.0.1:') || 
                       saved.includes('0.0.0.0:') ||
@@ -891,9 +894,13 @@ export default function App() {
           }
         }
         if (typeof cfg.brandLogoImage === 'string') {
-          if (cfg.brandLogoImage.trim() !== '') {
-            setBrandLogoImage(cfg.brandLogoImage);
-            safeSetLocalStorage('safari_dynamic_logo', cfg.brandLogoImage);
+          const normalizedLogo =
+            cfg.brandLogoImage.trim() === './logo.jpg' || cfg.brandLogoImage.trim() === '/logo.jpg'
+              ? SAFARI_LODGE_LOGO
+              : cfg.brandLogoImage.trim();
+          if (normalizedLogo !== '') {
+            setBrandLogoImage(normalizedLogo);
+            safeSetLocalStorage('safari_dynamic_logo', normalizedLogo);
           } else {
             setBrandLogoImage(SAFARI_LODGE_LOGO);
             localStorage.removeItem('safari_dynamic_logo');
@@ -1004,36 +1011,37 @@ export default function App() {
   const [selectedRoomForBooking, setSelectedRoomForBooking] = useState<Room | null>(null);
   const [showBookingSuccess, setShowBookingSuccess] = useState(false);
 
-  // Keep Google-crawlable logo metadata synchronized with brandLogoImage while preserving square multi-size PNG favicons by default
+  // Keep Google-crawlable single logo metadata synchronized with brandLogoImage
   useEffect(() => {
     const candidate = (brandLogoImage || SAFARI_LODGE_LOGO).trim();
     if (!candidate || candidate.startsWith('data:') || candidate.startsWith('blob:')) return;
     try {
-      const isDefaultLogo = candidate === SAFARI_LODGE_LOGO || candidate === './logo.jpg' || candidate === '/logo.jpg';
+      const isDefaultLogo =
+        candidate === SAFARI_LODGE_LOGO ||
+        candidate === './logo.png' ||
+        candidate === '/logo.png' ||
+        candidate === './logo.jpg' ||
+        candidate === '/logo.jpg';
       const resolvedUrl = isDefaultLogo
-        ? new URL('/logo-512x512.png', window.location.origin).href
+        ? new URL('/logo.png', window.location.origin).href
         : new URL(candidate, window.location.href).href;
 
       const favicon = document.getElementById('favicon-link');
-      const appleIcon = document.getElementById('apple-icon-link');
       const ogImg = document.getElementById('og-image-meta');
       const twImg = document.getElementById('twitter-image-meta');
-      if (!isDefaultLogo) {
-        if (favicon) favicon.setAttribute('href', resolvedUrl);
-        if (appleIcon) appleIcon.setAttribute('href', resolvedUrl);
-      } else {
-        if (favicon) favicon.setAttribute('href', '/favicon-48x48.png');
-        if (appleIcon) appleIcon.setAttribute('href', '/apple-touch-icon.png');
-      }
+      if (favicon) favicon.setAttribute('href', isDefaultLogo ? '/logo.png' : resolvedUrl);
       if (ogImg) ogImg.setAttribute('content', resolvedUrl);
       if (twImg) twImg.setAttribute('content', resolvedUrl);
       const ldEl = document.getElementById('lodging-jsonld');
       if (ldEl) {
         const ld = JSON.parse(ldEl.textContent || '{}');
-        ld.logo = isDefaultLogo
-          ? { '@type': 'ImageObject', url: resolvedUrl, width: 512, height: 512 }
-          : resolvedUrl;
-        ld.image = resolvedUrl;
+        const hotelNode = Array.isArray(ld['@graph']) ? ld['@graph'][0] : ld;
+        if (hotelNode) {
+          hotelNode.logo = isDefaultLogo
+            ? { '@type': 'ImageObject', url: resolvedUrl, width: 384, height: 384 }
+            : resolvedUrl;
+          hotelNode.image = resolvedUrl;
+        }
         ldEl.textContent = JSON.stringify(ld);
       }
     } catch {
