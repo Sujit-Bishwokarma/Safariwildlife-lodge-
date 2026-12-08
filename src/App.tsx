@@ -193,10 +193,179 @@ interface UploadResult {
 }
 
 const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
-const DIRECT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
-const PARALLEL_CHUNK_BYTES = 8 * 1024 * 1024;
-const FALLBACK_CHUNK_SIZES = [2 * 1024 * 1024, 900 * 1024];
+const DIRECT_UPLOAD_MAX_BYTES = 4 * 1024 * 1024;
+const DEFAULT_PARALLEL_CHUNK_BYTES = 4 * 1024 * 1024;
+const FALLBACK_CHUNK_SIZES = [2 * 1024 * 1024, 900 * 1024, 512 * 1024];
 const PARALLEL_UPLOAD_CONCURRENCY = 4;
+
+// Keeps uploaded videos playing instantaneously from local memory while live visitors stream from ./uploads/...
+const uploadedVideoPreviewCache = new Map<string, string>();
+
+let cachedServerUploadLimits: { perRequestBytes: number; chunkBytes: number } | null = null;
+
+const getServerUploadLimits = async (): Promise<{ perRequestBytes: number; chunkBytes: number }> => {
+  const savedChunk = Number(sessionStorage.getItem('safari_working_chunk_bytes') || '0');
+  if (cachedServerUploadLimits) {
+    return savedChunk > 0
+      ? { ...cachedServerUploadLimits, chunkBytes: Math.min(cachedServerUploadLimits.chunkBytes, savedChunk) }
+      : cachedServerUploadLimits;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2000);
+    const res = await fetch('./api.php?action=upload_limits', { cache: 'no-store', signal: controller.signal });
+    window.clearTimeout(timer);
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = await res.json();
+      if (data && data.ok) {
+        const perRequestBytes = Number(data.serverPerRequestBytes) || DIRECT_UPLOAD_MAX_BYTES;
+        const chunkBytes = Number(data.recommendedChunkBytes) || DEFAULT_PARALLEL_CHUNK_BYTES;
+        cachedServerUploadLimits = { perRequestBytes, chunkBytes };
+        return savedChunk > 0
+          ? { perRequestBytes, chunkBytes: Math.min(chunkBytes, savedChunk) }
+          : cachedServerUploadLimits;
+      }
+    }
+  } catch {
+    // Fallback to safe defaults when offline or timed out
+  }
+  return {
+    perRequestBytes: DIRECT_UPLOAD_MAX_BYTES,
+    chunkBytes: savedChunk > 0 ? savedChunk : DEFAULT_PARALLEL_CHUNK_BYTES
+  };
+};
+
+// Relocates MP4 'moov' atom before 'mdat' (faststart) in <50ms without re-encoding so videos start playing instantly
+const MP4_CONTAINER_TYPES = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'edts', 'udta', 'mvex']);
+
+const readBoxTypeAscii = (bytes: Uint8Array, offset: number): string =>
+  String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+
+const patchMoovChunkOffsets = (
+  moovBytes: Uint8Array,
+  mdatStart: number,
+  moovStart: number,
+  shiftBytes: number
+): boolean => {
+  const view = new DataView(moovBytes.buffer, moovBytes.byteOffset, moovBytes.byteLength);
+
+  const walk = (start: number, end: number): boolean => {
+    let pos = start;
+    while (pos + 8 <= end) {
+      let boxSize = view.getUint32(pos, false);
+      const boxType = readBoxTypeAscii(moovBytes, pos + 4);
+      let headerSize = 8;
+      if (boxSize === 1) {
+        if (pos + 16 > end) return false;
+        boxSize = Number(view.getBigUint64(pos + 8, false));
+        headerSize = 16;
+      } else if (boxSize === 0) {
+        boxSize = end - pos;
+      }
+      if (boxSize < headerSize || pos + boxSize > end) return false;
+
+      if (MP4_CONTAINER_TYPES.has(boxType)) {
+        if (!walk(pos + headerSize, pos + boxSize)) return false;
+      } else if (boxType === 'stco') {
+        if (pos + headerSize + 8 > pos + boxSize) return false;
+        const entryCount = view.getUint32(pos + headerSize + 4, false);
+        const entriesStart = pos + headerSize + 8;
+        if (entriesStart + entryCount * 4 > pos + boxSize) return false;
+        for (let i = 0; i < entryCount; i++) {
+          const entryPos = entriesStart + i * 4;
+          const chunkOffset = view.getUint32(entryPos, false);
+          if (chunkOffset >= mdatStart && chunkOffset < moovStart) {
+            const updated = chunkOffset + shiftBytes;
+            if (updated > 0xffffffff) return false;
+            view.setUint32(entryPos, updated, false);
+          }
+        }
+      } else if (boxType === 'co64') {
+        if (pos + headerSize + 8 > pos + boxSize) return false;
+        const entryCount = view.getUint32(pos + headerSize + 4, false);
+        const entriesStart = pos + headerSize + 8;
+        if (entriesStart + entryCount * 8 > pos + boxSize) return false;
+        for (let i = 0; i < entryCount; i++) {
+          const entryPos = entriesStart + i * 8;
+          const chunkOffset = view.getBigUint64(entryPos, false);
+          if (chunkOffset >= BigInt(mdatStart) && chunkOffset < BigInt(moovStart)) {
+            view.setBigUint64(entryPos, chunkOffset + BigInt(shiftBytes), false);
+          }
+        }
+      }
+      pos += boxSize;
+    }
+    return true;
+  };
+
+  return walk(0, moovBytes.byteLength);
+};
+
+const ensureMp4FastStart = async (file: File): Promise<File> => {
+  const isMp4 = /\.(mp4|m4v)$/i.test(file.name) || file.type === 'video/mp4';
+  if (!isMp4 || file.size < 64 || file.size > MAX_UPLOAD_BYTES) return file;
+
+  try {
+    const boxes: Array<{ type: string; offset: number; size: number }> = [];
+    let offset = 0;
+    let safetyCount = 0;
+    while (offset + 8 <= file.size && safetyCount < 256) {
+      safetyCount++;
+      const headerBuf = await file.slice(offset, Math.min(file.size, offset + 16)).arrayBuffer();
+      if (headerBuf.byteLength < 8) return file;
+      const bytes = new Uint8Array(headerBuf);
+      const view = new DataView(headerBuf);
+      let size = view.getUint32(0, false);
+      const type = readBoxTypeAscii(bytes, 4);
+      let headerSize = 8;
+      if (size === 1) {
+        if (headerBuf.byteLength < 16) return file;
+        size = Number(view.getBigUint64(8, false));
+        headerSize = 16;
+      } else if (size === 0) {
+        size = file.size - offset;
+      }
+      if (!Number.isFinite(size) || size < headerSize || offset + size > file.size) {
+        return file;
+      }
+      boxes.push({ type, offset, size });
+      offset += size;
+    }
+
+    if (boxes.some((b) => b.type === 'moof' || b.type === 'mfra' || b.type === 'sidx')) {
+      return file;
+    }
+    const moov = boxes.find((b) => b.type === 'moov');
+    const mdat = boxes.find((b) => b.type === 'mdat');
+    if (!moov || !mdat || moov.offset < mdat.offset || moov.size > 32 * 1024 * 1024) {
+      return file;
+    }
+
+    const moovBuf = await file.slice(moov.offset, moov.offset + moov.size).arrayBuffer();
+    const moovBytes = new Uint8Array(moovBuf);
+    if (!patchMoovChunkOffsets(moovBytes, mdat.offset, moov.offset, moov.size)) {
+      return file;
+    }
+
+    const parts: BlobPart[] = [];
+    if (mdat.offset > 0) {
+      parts.push(file.slice(0, mdat.offset));
+    }
+    parts.push(moovBytes);
+    parts.push(file.slice(mdat.offset, moov.offset));
+    const afterMoov = moov.offset + moov.size;
+    if (afterMoov < file.size) {
+      parts.push(file.slice(afterMoov, file.size));
+    }
+    return new File(parts, file.name, {
+      type: file.type || 'video/mp4',
+      lastModified: file.lastModified
+    });
+  } catch {
+    return file;
+  }
+};
 
 const createUploadSessionId = (): string => {
   const bytes = new Uint8Array(12);
@@ -307,7 +476,7 @@ const uploadSingleChunkXHR = (
 
 const uploadFileInChunks = async (
   file: File,
-  chunkSize = PARALLEL_CHUNK_BYTES,
+  chunkSize = DEFAULT_PARALLEL_CHUNK_BYTES,
   onProgress?: (percent: number) => void
 ): Promise<UploadResult> => {
   const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
@@ -317,10 +486,9 @@ const uploadFileInChunks = async (
   const reportAggregateProgress = () => {
     if (!onProgress || file.size <= 0) return;
     const totalLoaded = chunkLoadedBytes.reduce((sum, val) => sum + val, 0);
-    onProgress(Math.min(99, Math.round((totalLoaded / file.size) * 100)));
+    onProgress(Math.min(98, Math.round((totalLoaded / file.size) * 98)));
   };
 
-  // Probe chunk 0 first so any proxy payload limit (HTTP 413) is detected immediately
   const sendChunkWithRetry = async (chunkIndex: number) => {
     const start = chunkIndex * chunkSize;
     const end = Math.min(file.size, start + chunkSize);
@@ -358,6 +526,7 @@ const uploadFileInChunks = async (
     if (firstResult.needsSmallerChunks) {
       const nextSmallerSize = FALLBACK_CHUNK_SIZES.find((size) => size < chunkSize);
       if (nextSmallerSize) {
+        sessionStorage.setItem('safari_working_chunk_bytes', String(nextSmallerSize));
         return await uploadFileInChunks(file, nextSmallerSize, onProgress);
       }
       return { url: null, serverError: 'Server rejected upload chunk (HTTP 413 payload limit)' };
@@ -428,11 +597,16 @@ const uploadFileToServer = async (
   }
 
   try {
-    if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
-      const direct = await uploadSingleRequest(file, onProgress);
-      if (direct.needsChunkFallback && file.size > FALLBACK_CHUNK_SIZES[FALLBACK_CHUNK_SIZES.length - 1]) {
+    const [preparedFile, limits] = await Promise.all([
+      ensureMp4FastStart(file),
+      getServerUploadLimits()
+    ]);
+
+    if (preparedFile.size <= Math.min(DIRECT_UPLOAD_MAX_BYTES, limits.perRequestBytes)) {
+      const direct = await uploadSingleRequest(preparedFile, onProgress);
+      if (direct.needsChunkFallback && preparedFile.size > FALLBACK_CHUNK_SIZES[FALLBACK_CHUNK_SIZES.length - 1]) {
         if (onProgress) onProgress(0);
-        return await uploadFileInChunks(file, PARALLEL_CHUNK_BYTES, onProgress);
+        return await uploadFileInChunks(preparedFile, limits.chunkBytes, onProgress);
       }
       if (direct.needsChunkFallback) {
         return { url: null, serverError: 'File exceeds server upload size limit (HTTP 413)' };
@@ -440,7 +614,7 @@ const uploadFileToServer = async (
       return direct;
     }
 
-    return await uploadFileInChunks(file, PARALLEL_CHUNK_BYTES, onProgress);
+    return await uploadFileInChunks(preparedFile, limits.chunkBytes, onProgress);
   } catch {
     return { url: null, offline: true };
   }
@@ -635,9 +809,26 @@ export default function App() {
   const [heroVideoReady, setHeroVideoReady] = useState(false);
   const heroVideoBlobUrlRef = React.useRef<string | null>(null);
 
+  const resolveHeroVideoMedia = (rawUrl: string): { isYoutube: boolean; src: string } => {
+    const trimmed = rawUrl.trim();
+    const ytMatch = trimmed.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    if (ytMatch && ytMatch[1]) {
+      const id = ytMatch[1];
+      return {
+        isYoutube: true,
+        src: `https://www.youtube.com/embed/${id}?autoplay=1&mute=1&loop=1&playlist=${id}&controls=0&rel=0&playsinline=1&modestbranding=1`
+      };
+    }
+    return { isYoutube: false, src: uploadedVideoPreviewCache.get(trimmed) || trimmed };
+  };
+
+  const resolvedHeroVideoSrc = heroBgVideo ? resolveHeroVideoMedia(heroBgVideo).src : '';
+
   useEffect(() => {
-    setHeroVideoReady(false);
-  }, [heroBgVideo]);
+    if (!resolvedHeroVideoSrc) {
+      setHeroVideoReady(false);
+    }
+  }, [resolvedHeroVideoSrc]);
 
   useEffect(() => {
     let active = true;
@@ -672,8 +863,18 @@ export default function App() {
       triggerAdminStatus('⚠️ Please select a valid video file (MP4, WebM, MOV).');
       return;
     }
+
+    // Play immediately from local memory so the hero background displays with zero wait
+    const previousHeroVideo = heroBgVideo;
+    if (heroVideoBlobUrlRef.current) {
+      URL.revokeObjectURL(heroVideoBlobUrlRef.current);
+    }
+    const instantPreviewUrl = URL.createObjectURL(file);
+    heroVideoBlobUrlRef.current = instantPreviewUrl;
+    setHeroBgVideo(instantPreviewUrl);
     setUploadingHeroVideo(true);
     setHeroVideoProgress(0);
+
     try {
       const result = await uploadFileToServer(file, (pct) => setHeroVideoProgress(pct));
       if (result.url) {
@@ -682,16 +883,13 @@ export default function App() {
         } catch (err) {
           console.error(err);
         }
-        if (heroVideoBlobUrlRef.current) {
-          URL.revokeObjectURL(heroVideoBlobUrlRef.current);
-          heroVideoBlobUrlRef.current = null;
-        }
+        uploadedVideoPreviewCache.set(result.url, instantPreviewUrl);
         setHeroBgVideo(result.url);
         localStorage.setItem('safari_dynamic_hero_video', result.url);
         localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
         const savedLive = await syncToLiveSite({ heroBgVideo: result.url }, true);
         if (savedLive) {
-          triggerAdminStatus('🎬 Hero video uploaded & saved to live site!');
+          triggerAdminStatus('🎬 Hero video saved to live site!');
         } else {
           markConfigDirty();
           triggerAdminStatus('🎬 Hero video uploaded! Click "Sync to Live" to publish.');
@@ -700,17 +898,14 @@ export default function App() {
       }
 
       if (result.serverError) {
+        URL.revokeObjectURL(instantPreviewUrl);
+        heroVideoBlobUrlRef.current = null;
+        setHeroBgVideo(previousHeroVideo);
         triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}. Use a smaller file or paste a video URL.`);
         return;
       }
 
       await saveHeroVideoToIDB(file);
-      if (heroVideoBlobUrlRef.current) {
-        URL.revokeObjectURL(heroVideoBlobUrlRef.current);
-      }
-      const objectUrl = URL.createObjectURL(file);
-      heroVideoBlobUrlRef.current = objectUrl;
-      setHeroBgVideo(objectUrl);
       localStorage.removeItem('safari_dynamic_hero_video');
       localStorage.setItem('safari_dynamic_hero_video_mode', 'upload');
       triggerAdminStatus('🎬 Preview video saved in this browser only (PHP backend offline).');
@@ -729,28 +924,19 @@ export default function App() {
     } catch (err) {
       console.error('Failed to clear hero video from IndexedDB', err);
     }
+    if (heroBgVideo && uploadedVideoPreviewCache.has(heroBgVideo)) {
+      uploadedVideoPreviewCache.delete(heroBgVideo);
+    }
     if (heroVideoBlobUrlRef.current) {
       URL.revokeObjectURL(heroVideoBlobUrlRef.current);
       heroVideoBlobUrlRef.current = null;
     }
+    setHeroVideoReady(false);
     setHeroBgVideo('');
     localStorage.removeItem('safari_dynamic_hero_video');
     localStorage.removeItem('safari_dynamic_hero_video_mode');
     markConfigDirty();
     triggerAdminStatus('🔄 Hero background switched back to image!');
-  };
-
-  const resolveHeroVideoMedia = (rawUrl: string): { isYoutube: boolean; src: string } => {
-    const trimmed = rawUrl.trim();
-    const ytMatch = trimmed.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
-    if (ytMatch && ytMatch[1]) {
-      const id = ytMatch[1];
-      return {
-        isYoutube: true,
-        src: `https://www.youtube.com/embed/${id}?autoplay=1&mute=1&loop=1&playlist=${id}&controls=0&rel=0&playsinline=1&modestbranding=1`
-      };
-    }
-    return { isYoutube: false, src: trimmed };
   };
 
   const [updatesVideoUrl, setUpdatesVideoUrl] = useState<string>(() => {
@@ -796,8 +982,17 @@ export default function App() {
       triggerAdminStatus('⚠️ Please select a valid video file (MP4, WebM, MOV).');
       return;
     }
+
+    const previousUpdatesVideo = updatesVideoUrl;
+    if (updatesVideoBlobUrlRef.current) {
+      URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+    }
+    const instantPreviewUrl = URL.createObjectURL(file);
+    updatesVideoBlobUrlRef.current = instantPreviewUrl;
+    setUpdatesVideoUrl(instantPreviewUrl);
     setUploadingUpdatesVideo(true);
     setUpdatesVideoProgress(0);
+
     try {
       const result = await uploadFileToServer(file, (pct) => setUpdatesVideoProgress(pct));
       if (result.url) {
@@ -806,15 +1001,12 @@ export default function App() {
         } catch (err) {
           console.error(err);
         }
-        if (updatesVideoBlobUrlRef.current) {
-          URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
-          updatesVideoBlobUrlRef.current = null;
-        }
+        uploadedVideoPreviewCache.set(result.url, instantPreviewUrl);
         setUpdatesVideoUrl(result.url);
         localStorage.setItem('safari_dynamic_updates_video', result.url);
         const savedLive = await syncToLiveSite({ updatesVideoUrl: result.url }, true);
         if (savedLive) {
-          triggerAdminStatus('🎬 Hotel Tour video uploaded & saved to live site!');
+          triggerAdminStatus('🎬 Hotel Tour video saved to live site!');
         } else {
           markConfigDirty();
           triggerAdminStatus('🎬 Tour video uploaded! Click "Sync to Live" to publish.');
@@ -823,17 +1015,14 @@ export default function App() {
       }
 
       if (result.serverError) {
+        URL.revokeObjectURL(instantPreviewUrl);
+        updatesVideoBlobUrlRef.current = null;
+        setUpdatesVideoUrl(previousUpdatesVideo);
         triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}. Use a smaller file or paste a video URL.`);
         return;
       }
 
       await saveUpdatesVideoToIDB(file);
-      if (updatesVideoBlobUrlRef.current) {
-        URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
-      }
-      const objectUrl = URL.createObjectURL(file);
-      updatesVideoBlobUrlRef.current = objectUrl;
-      setUpdatesVideoUrl(objectUrl);
       localStorage.removeItem('safari_dynamic_updates_video');
       triggerAdminStatus('🎬 Tour video saved in this browser only (PHP backend offline).');
     } catch (err) {
@@ -850,6 +1039,9 @@ export default function App() {
       await clearUpdatesVideoFromIDB();
     } catch (err) {
       console.error('Failed to clear updates video from IndexedDB', err);
+    }
+    if (updatesVideoUrl && uploadedVideoPreviewCache.has(updatesVideoUrl)) {
+      uploadedVideoPreviewCache.delete(updatesVideoUrl);
     }
     if (updatesVideoBlobUrlRef.current) {
       URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
@@ -1001,17 +1193,29 @@ export default function App() {
     setSyncStatus((prev) => (prev === 'syncing' ? prev : 'unsynced'));
   };
 
-  // Fetch latest configuration from ./api.php on mount and keep localStorage backup
+  // Fetch latest configuration from ./api.php (reusing early <head> pre-fetch if available)
   useEffect(() => {
     let active = true;
-    fetch('./api.php', { cache: 'no-store' })
-      .then(async (res) => {
-        const contentType = res.headers.get('content-type') || '';
-        if (!res.ok || !contentType.includes('application/json')) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        return res.json();
-      })
+    const preFetchedPromise = (
+      window as unknown as { __safariInitialConfigPromise?: Promise<unknown> }
+    ).__safariInitialConfigPromise;
+
+    const loadConfigPromise = preFetchedPromise
+      ? preFetchedPromise.then((data) => {
+          if (!data || typeof data !== 'object') {
+            throw new Error('Offline or non-JSON');
+          }
+          return data;
+        })
+      : fetch('./api.php', { cache: 'no-store' }).then(async (res) => {
+          const contentType = res.headers.get('content-type') || '';
+          if (!res.ok || !contentType.includes('application/json')) {
+            throw new Error(`HTTP ${res.status}`);
+          }
+          return res.json();
+        });
+
+    loadConfigPromise
       .then((data) => {
         if (!active || !data || typeof data !== 'object') {
           if (active) setSyncStatus('offline');
@@ -1966,6 +2170,9 @@ export default function App() {
                     if (el) {
                       el.defaultMuted = true;
                       el.muted = true;
+                      if (el.readyState >= 2) {
+                        queueMicrotask(() => setHeroVideoReady(true));
+                      }
                       if (el.paused) {
                         el.play().catch(() => {});
                       }
@@ -1978,6 +2185,10 @@ export default function App() {
                   muted
                   playsInline
                   preload="auto"
+                  onLoadedMetadata={(e) => {
+                    e.currentTarget.muted = true;
+                    e.currentTarget.play().catch(() => {});
+                  }}
                   onLoadedData={() => setHeroVideoReady(true)}
                   onCanPlay={() => setHeroVideoReady(true)}
                   onPlaying={() => setHeroVideoReady(true)}
@@ -2342,7 +2553,7 @@ export default function App() {
                   src={tourMedia.src}
                   controls
                   playsInline
-                  preload="metadata"
+                  preload="auto"
                   className="w-full h-full object-cover"
                 />
               );
@@ -4389,9 +4600,7 @@ export default function App() {
                             <Video className={`w-7 h-7 mb-2 text-brass group-hover:scale-110 transition-all ${uploadingHeroVideo ? 'animate-bounce' : ''}`} />
                             <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
                               {uploadingHeroVideo
-                                ? heroVideoProgress === 99
-                                  ? 'SAVING VIDEO TO SITE...'
-                                  : `UPLOADING VIDEO${heroVideoProgress !== null ? ` (${heroVideoProgress}%)` : '...'}`
+                                ? `UPLOADING VIDEO${heroVideoProgress !== null ? ` (${heroVideoProgress}%)` : '...'}`
                                 : 'UPLOAD BACKGROUND VIDEO'}
                             </span>
                             <span className="text-[9px] text-zinc-400 font-mono mt-1">MP4, WebM, MOV up to 500 MB • Autoplays muted in loop</span>
@@ -4548,7 +4757,7 @@ export default function App() {
                                 src={tourMedia.src}
                                 controls
                                 playsInline
-                                preload="metadata"
+                                preload="auto"
                                 className="w-full h-full object-cover"
                               />
                             );
@@ -4577,12 +4786,10 @@ export default function App() {
                           <Video className={`w-8 h-8 mb-2.5 text-brass group-hover:scale-110 transition-all ${uploadingUpdatesVideo ? 'animate-bounce' : ''}`} />
                           <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
                             {uploadingUpdatesVideo
-                              ? updatesVideoProgress === 99
-                                ? 'SAVING VIDEO TO SITE...'
-                                : `UPLOADING VIDEO${updatesVideoProgress !== null ? ` (${updatesVideoProgress}%)` : '...'}`
+                              ? `UPLOADING VIDEO${updatesVideoProgress !== null ? ` (${updatesVideoProgress}%)` : '...'}`
                               : 'UPLOAD VIDEO FROM DEVICE'}
                           </span>
-                          <span className="text-[9px] text-zinc-400 font-mono mt-1.5">MP4, WebM, MOV up to 500 MB • Fast parallel upload</span>
+                          <span className="text-[9px] text-zinc-400 font-mono mt-1.5">MP4, WebM, MOV up to 500 MB • Instant playback</span>
                         </div>
                         <div className="space-y-1">
                           <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-medium">Or paste direct video URL (MP4 / WebM / YouTube):</label>

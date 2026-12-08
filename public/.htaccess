@@ -68,6 +68,15 @@ DirectoryIndex index.html
   <FilesMatch "^(index\.html|site_config\.json|api\.php)$">
     Header set Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
   </FilesMatch>
+
+  <FilesMatch "\.(mp4|webm|mov|m4v|ogg)$">
+    Header set Accept-Ranges "bytes"
+    Header set Cache-Control "public, max-age=2592000"
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_setenvif.c>
+  SetEnvIfNoCase Request_URI \.(mp4|webm|mov|m4v|ogg)$ no-gzip=1 dont-vary=1
 </IfModule>
 
 <IfModule mod_rewrite.c>
@@ -103,6 +112,8 @@ DirectoryIndex index.html
   ExpiresByType image/svg+xml "access plus 1 year"
   ExpiresByType video/mp4 "access plus 1 month"
   ExpiresByType video/webm "access plus 1 month"
+  ExpiresByType video/quicktime "access plus 1 month"
+  ExpiresByType video/x-m4v "access plus 1 month"
   ExpiresByType text/css "access plus 1 year"
   ExpiresByType application/javascript "access plus 1 year"
 </IfModule>

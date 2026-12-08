@@ -142,6 +142,13 @@
             ldEl.textContent = JSON.stringify(ld);
           } catch (e) {}
         }
+        window.__safariInitialConfigPromise = fetch('./api.php', { cache: 'no-store' })
+          .then(function (res) {
+            var ct = res.headers.get('content-type') || '';
+            if (!res.ok || ct.indexOf('application/json') === -1) return null;
+            return res.json();
+          })
+          .catch(function () { return null; });
       })();
     </script>
   </head>

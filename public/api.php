@@ -76,7 +76,35 @@ function ensureUploadsDirWritable($uploadsDir) {
     }
 }
 
+function parsePhpSizeBytes($val) {
+    $val = trim((string)$val);
+    if ($val === '') return 0;
+    $num = (int)$val;
+    $unit = strtolower(substr($val, -1));
+    if ($unit === 'g') $num *= 1024 * 1024 * 1024;
+    elseif ($unit === 'm') $num *= 1024 * 1024;
+    elseif ($unit === 'k') $num *= 1024;
+    return $num;
+}
+
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+if ($method === 'GET' && $action === 'upload_limits') {
+    $uploadMax = parsePhpSizeBytes(ini_get('upload_max_filesize'));
+    $postMax = parsePhpSizeBytes(ini_get('post_max_size'));
+    $effective = ($uploadMax > 0 && $postMax > 0) ? min($uploadMax, $postMax) : max($uploadMax, $postMax);
+    if ($effective <= 0) {
+        $effective = 4 * 1024 * 1024;
+    }
+    $safeLimit = (int)floor($effective * 0.85);
+    $recommendedChunk = max(512 * 1024, min(8 * 1024 * 1024, $safeLimit));
+    respond(200, [
+        'ok' => true,
+        'maxUploadBytes' => $maxUploadBytes,
+        'serverPerRequestBytes' => $safeLimit,
+        'recommendedChunkBytes' => $recommendedChunk
+    ]);
+}
 
 if ($method === 'GET') {
     if (!file_exists($configFile)) {
