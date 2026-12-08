@@ -807,7 +807,15 @@ export default function App() {
   const [uploadingHeroVideo, setUploadingHeroVideo] = useState(false);
   const [heroVideoProgress, setHeroVideoProgress] = useState<number | null>(null);
   const [heroVideoReady, setHeroVideoReady] = useState(false);
+  const [heroCacheRevision, setHeroCacheRevision] = useState(0);
+  const [allowTourPreload, setAllowTourPreload] = useState(false);
   const heroVideoBlobUrlRef = React.useRef<string | null>(null);
+  const heroVideoElRef = React.useRef<HTMLVideoElement | null>(null);
+  const tourSectionRef = React.useRef<HTMLElement | null>(null);
+  const pendingHeroSeekTimeRef = React.useRef<number>(0);
+  const heroStallCountRef = React.useRef<number>(0);
+  const heroBufferCushionTimerRef = React.useRef<number | null>(null);
+  const heroBufferingPauseRef = React.useRef<boolean>(false);
 
   const resolveHeroVideoMedia = (rawUrl: string): { isYoutube: boolean; src: string } => {
     const trimmed = rawUrl.trim();
@@ -822,13 +830,168 @@ export default function App() {
     return { isYoutube: false, src: uploadedVideoPreviewCache.get(trimmed) || trimmed };
   };
 
+  void heroCacheRevision;
   const resolvedHeroVideoSrc = heroBgVideo ? resolveHeroVideoMedia(heroBgVideo).src : '';
 
   useEffect(() => {
+    heroStallCountRef.current = 0;
+    heroBufferingPauseRef.current = false;
+    if (heroBufferCushionTimerRef.current !== null) {
+      window.clearTimeout(heroBufferCushionTimerRef.current);
+      heroBufferCushionTimerRef.current = null;
+    }
     if (!resolvedHeroVideoSrc) {
       setHeroVideoReady(false);
     }
   }, [resolvedHeroVideoSrc]);
+
+  // 4-stream parallel Range pre-cacher + CacheStorage persistence so hero background video stops buffering permanently
+  useEffect(() => {
+    const trimmed = heroBgVideo.trim();
+    if (
+      !trimmed ||
+      trimmed.startsWith('blob:') ||
+      trimmed.startsWith('data:') ||
+      resolveHeroVideoMedia(trimmed).isYoutube ||
+      uploadedVideoPreviewCache.has(trimmed)
+    ) {
+      return;
+    }
+
+    let absUrl: URL;
+    try {
+      absUrl = new URL(trimmed, window.location.href);
+      if (absUrl.origin !== window.location.origin) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const applyCachedBlob = (blob: Blob) => {
+      if (cancelled) return;
+      if (heroVideoBlobUrlRef.current) {
+        URL.revokeObjectURL(heroVideoBlobUrlRef.current);
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      heroVideoBlobUrlRef.current = blobUrl;
+      uploadedVideoPreviewCache.set(trimmed, blobUrl);
+      if (heroVideoElRef.current) {
+        pendingHeroSeekTimeRef.current = heroVideoElRef.current.currentTime || 0;
+      }
+      setAllowTourPreload(true);
+      setHeroCacheRevision((v) => v + 1);
+    };
+
+    const run = async () => {
+      try {
+        const cache = 'caches' in window ? await caches.open('safari-video-cache-v1') : null;
+        if (cache) {
+          const hit = await cache.match(absUrl.href);
+          if (hit) {
+            const cachedBlob = await hit.blob();
+            if (cachedBlob.size > 0) {
+              applyCachedBlob(cachedBlob);
+              return;
+            }
+          }
+        }
+
+        // Let frame 1 render first, then pre-cache the video via 4 parallel Range connections
+        await new Promise((r) => setTimeout(r, 250));
+        if (cancelled) return;
+
+        const headRes = await fetch(absUrl.href, { method: 'HEAD', signal: controller.signal });
+        if (!headRes.ok || cancelled) return;
+
+        const contentType = headRes.headers.get('content-type') || 'video/mp4';
+        if (!contentType.startsWith('video/') && !contentType.includes('octet-stream')) return;
+
+        const totalBytes = Number(headRes.headers.get('content-length') || '0');
+        const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
+        if (totalBytes <= 0 || totalBytes > 200 * 1024 * 1024 || !acceptRanges.includes('bytes')) {
+          return;
+        }
+
+        const chunkBytes = 2 * 1024 * 1024;
+        const totalParts = Math.ceil(totalBytes / chunkBytes);
+        const partBuffers = new Array<ArrayBuffer>(totalParts);
+        let nextPart = 0;
+        let singleFullBlob: Blob | null = null;
+
+        const worker = async () => {
+          while (!cancelled && !singleFullBlob) {
+            const idx = nextPart++;
+            if (idx >= totalParts) break;
+            const start = idx * chunkBytes;
+            const end = Math.min(totalBytes - 1, start + chunkBytes - 1);
+            const res = await fetch(absUrl.href, {
+              headers: { Range: `bytes=${start}-${end}` },
+              signal: controller.signal
+            });
+            if (!res.ok || cancelled) throw new Error('Range fetch failed');
+            if (res.status === 200 && idx === 0) {
+              singleFullBlob = await res.blob();
+              return;
+            }
+            if (res.status !== 206) throw new Error('Expected 206 Partial Content');
+            partBuffers[idx] = await res.arrayBuffer();
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: Math.min(4, totalParts) }, () => worker())
+        );
+        if (cancelled) return;
+
+        const fullBlob = singleFullBlob || new Blob(partBuffers, { type: contentType });
+        if (cache && fullBlob.size > 0) {
+          cache
+            .put(absUrl.href, new Response(fullBlob, { headers: { 'Content-Type': contentType } }))
+            .catch(() => {});
+        }
+        applyCachedBlob(fullBlob);
+      } catch {
+        // Fallback smoothly to native streaming if aborted or unsupported
+      }
+    };
+
+    run();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [heroBgVideo]);
+
+  // Prioritize hero video bandwidth first, then preload tour video once hero is smooth or scrolled near #updates
+  useEffect(() => {
+    if (!heroBgVideo.trim() || resolveHeroVideoMedia(heroBgVideo).isYoutube) {
+      setAllowTourPreload(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setAllowTourPreload(true), 6000);
+    const el = tourSectionRef.current;
+    let observer: IntersectionObserver | null = null;
+    if (el && 'IntersectionObserver' in window) {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setAllowTourPreload(true);
+            observer?.disconnect();
+          }
+        },
+        { rootMargin: '600px 0px' }
+      );
+      observer.observe(el);
+    }
+    return () => {
+      window.clearTimeout(timer);
+      observer?.disconnect();
+    };
+  }, [heroBgVideo]);
 
   useEffect(() => {
     let active = true;
@@ -2166,18 +2329,7 @@ export default function App() {
               return (
                 <video
                   key={heroMedia.src}
-                  ref={(el) => {
-                    if (el) {
-                      el.defaultMuted = true;
-                      el.muted = true;
-                      if (el.readyState >= 2) {
-                        queueMicrotask(() => setHeroVideoReady(true));
-                      }
-                      if (el.paused) {
-                        el.play().catch(() => {});
-                      }
-                    }
-                  }}
+                  ref={heroVideoElRef}
                   src={heroMedia.src}
                   poster={heroBgImage || undefined}
                   autoPlay
@@ -2186,12 +2338,71 @@ export default function App() {
                   playsInline
                   preload="auto"
                   onLoadedMetadata={(e) => {
-                    e.currentTarget.muted = true;
-                    e.currentTarget.play().catch(() => {});
+                    const vid = e.currentTarget;
+                    vid.defaultMuted = true;
+                    vid.muted = true;
+                    if (
+                      pendingHeroSeekTimeRef.current > 0 &&
+                      Number.isFinite(vid.duration) &&
+                      pendingHeroSeekTimeRef.current < vid.duration
+                    ) {
+                      vid.currentTime = pendingHeroSeekTimeRef.current;
+                    }
+                    pendingHeroSeekTimeRef.current = 0;
+                    vid.play().catch(() => {});
                   }}
                   onLoadedData={() => setHeroVideoReady(true)}
-                  onCanPlay={() => setHeroVideoReady(true)}
-                  onPlaying={() => setHeroVideoReady(true)}
+                  onCanPlay={(e) => {
+                    setHeroVideoReady(true);
+                    if (heroBufferingPauseRef.current) {
+                      heroBufferingPauseRef.current = false;
+                      e.currentTarget.play().catch(() => {});
+                    }
+                  }}
+                  onCanPlayThrough={() => {
+                    setHeroVideoReady(true);
+                    setAllowTourPreload(true);
+                  }}
+                  onPlaying={() => {
+                    heroBufferingPauseRef.current = false;
+                    setHeroVideoReady(true);
+                  }}
+                  onWaiting={(e) => {
+                    const vid = e.currentTarget;
+                    if (heroMedia.src.startsWith('blob:')) return;
+                    heroStallCountRef.current += 1;
+                    // Build a clean 2s buffer cushion instead of rapid micro-stuttering
+                    if (heroStallCountRef.current >= 2 && !heroBufferingPauseRef.current) {
+                      heroBufferingPauseRef.current = true;
+                      vid.pause();
+                      if (heroBufferCushionTimerRef.current !== null) {
+                        window.clearTimeout(heroBufferCushionTimerRef.current);
+                      }
+                      heroBufferCushionTimerRef.current = window.setTimeout(() => {
+                        heroBufferCushionTimerRef.current = null;
+                        if (heroBufferingPauseRef.current && heroVideoElRef.current) {
+                          heroBufferingPauseRef.current = false;
+                          heroVideoElRef.current.play().catch(() => {});
+                        }
+                      }, 1500);
+                    }
+                  }}
+                  onProgress={(e) => {
+                    const vid = e.currentTarget;
+                    if (!heroBufferingPauseRef.current || vid.buffered.length === 0) return;
+                    const now = vid.currentTime;
+                    for (let i = 0; i < vid.buffered.length; i++) {
+                      if (vid.buffered.start(i) <= now && vid.buffered.end(i) >= now + 2.0) {
+                        heroBufferingPauseRef.current = false;
+                        if (heroBufferCushionTimerRef.current !== null) {
+                          window.clearTimeout(heroBufferCushionTimerRef.current);
+                          heroBufferCushionTimerRef.current = null;
+                        }
+                        vid.play().catch(() => {});
+                        break;
+                      }
+                    }
+                  }}
                   onError={() => setHeroVideoReady(false)}
                   className="absolute inset-0 w-full h-full object-cover opacity-100"
                 />
@@ -2526,7 +2737,7 @@ export default function App() {
       </section>
 
       {/* OUR NEW UPDATES VIDEO SECTION */}
-      <section id="updates" className="scroll-mt-24 py-20 bg-teal-dark text-warm-white border-y border-brass/20 relative overflow-hidden">
+      <section ref={tourSectionRef} id="updates" className="scroll-mt-24 py-20 bg-teal-dark text-warm-white border-y border-brass/20 relative overflow-hidden">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
           <h2 className="font-serif text-3xl sm:text-4xl md:text-5xl text-warm-white tracking-tight font-bold text-center">
             Our Hotel Tour And Updates
@@ -2553,7 +2764,7 @@ export default function App() {
                   src={tourMedia.src}
                   controls
                   playsInline
-                  preload="auto"
+                  preload={allowTourPreload ? 'auto' : 'none'}
                   className="w-full h-full object-cover"
                 />
               );
@@ -4519,6 +4730,7 @@ export default function App() {
                                 loop
                                 muted
                                 playsInline
+                                preload="metadata"
                                 className="w-full h-full object-cover"
                               />
                             );
