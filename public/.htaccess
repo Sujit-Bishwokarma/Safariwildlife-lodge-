@@ -14,35 +14,35 @@ DirectoryIndex index.html
 </FilesMatch>
 
 <IfModule mod_php.c>
-  php_value upload_max_filesize 100M
-  php_value post_max_size 100M
-  php_value max_execution_time 300
-  php_value max_input_time 300
-  php_value memory_limit 256M
+  php_value upload_max_filesize 512M
+  php_value post_max_size 512M
+  php_value max_execution_time 600
+  php_value max_input_time 600
+  php_value memory_limit 512M
 </IfModule>
 
 <IfModule mod_php7.c>
-  php_value upload_max_filesize 100M
-  php_value post_max_size 100M
-  php_value max_execution_time 300
-  php_value max_input_time 300
-  php_value memory_limit 256M
+  php_value upload_max_filesize 512M
+  php_value post_max_size 512M
+  php_value max_execution_time 600
+  php_value max_input_time 600
+  php_value memory_limit 512M
 </IfModule>
 
 <IfModule lsapi_module>
-  php_value upload_max_filesize 100M
-  php_value post_max_size 100M
-  php_value max_execution_time 300
-  php_value max_input_time 300
-  php_value memory_limit 256M
+  php_value upload_max_filesize 512M
+  php_value post_max_size 512M
+  php_value max_execution_time 600
+  php_value max_input_time 600
+  php_value memory_limit 512M
 </IfModule>
 
 <IfModule LiteSpeed>
-  php_value upload_max_filesize 100M
-  php_value post_max_size 100M
-  php_value max_execution_time 300
-  php_value max_input_time 300
-  php_value memory_limit 256M
+  php_value upload_max_filesize 512M
+  php_value post_max_size 512M
+  php_value max_execution_time 600
+  php_value max_input_time 600
+  php_value memory_limit 512M
 </IfModule>
 
 <IfModule mod_mime.c>
@@ -56,6 +56,8 @@ DirectoryIndex index.html
   AddType image/avif .avif
   AddType video/mp4 .mp4
   AddType video/webm .webm
+  AddType video/quicktime .mov
+  AddType video/x-m4v .m4v
 </IfModule>
 
 <IfModule mod_headers.c>

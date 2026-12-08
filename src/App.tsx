@@ -192,8 +192,11 @@ interface UploadResult {
   offline?: boolean;
 }
 
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
-const CHUNK_UPLOAD_BYTES = 900 * 1024;
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const DIRECT_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+const PARALLEL_CHUNK_BYTES = 8 * 1024 * 1024;
+const FALLBACK_CHUNK_SIZES = [2 * 1024 * 1024, 900 * 1024];
+const PARALLEL_UPLOAD_CONCURRENCY = 4;
 
 const createUploadSessionId = (): string => {
   const bytes = new Uint8Array(12);
@@ -201,79 +204,243 @@ const createUploadSessionId = (): string => {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 };
 
-const uploadFileInChunks = async (file: File, chunkSize = CHUNK_UPLOAD_BYTES): Promise<UploadResult> => {
-  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
-  const uploadId = createUploadSessionId();
+const uploadSingleRequest = (
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<UploadResult & { needsChunkFallback?: boolean }> => {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', './api.php?action=upload', true);
+    xhr.upload.onprogress = (event) => {
+      if (onProgress && event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      const contentType = xhr.getResponseHeader('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        if (xhr.status === 413) {
+          resolve({ url: null, needsChunkFallback: true });
+          return;
+        }
+        resolve({ url: null, offline: true });
+        return;
+      }
+      try {
+        const data = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
+          if (onProgress) onProgress(100);
+          resolve({ url: data.url.trim() });
+          return;
+        }
+        const errMsg = String(data?.error || '');
+        if (xhr.status === 413 || /post_max_size|upload_max_filesize|exceeds server/i.test(errMsg)) {
+          resolve({ url: null, needsChunkFallback: true });
+          return;
+        }
+        resolve({ url: null, serverError: errMsg || `Server upload failed (HTTP ${xhr.status})` });
+      } catch {
+        resolve({ url: null, offline: true });
+      }
+    };
+    xhr.onerror = () => resolve({ url: null, offline: true });
+    const formData = new FormData();
+    formData.append('file', file);
+    xhr.send(formData);
+  });
+};
 
-  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-    const start = chunkIndex * chunkSize;
-    const end = Math.min(file.size, start + chunkSize);
-    const chunkBlob = file.slice(start, end);
+const uploadSingleChunkXHR = (
+  uploadId: string,
+  chunkIndex: number,
+  totalChunks: number,
+  fileName: string,
+  chunkBlob: Blob,
+  onChunkProgress: (loadedBytes: number) => void
+): Promise<{ ok: boolean; needsSmallerChunks?: boolean; serverError?: string; offline?: boolean }> => {
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', './api.php?action=upload_chunk', true);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onChunkProgress(Math.min(chunkBlob.size, event.loaded));
+      }
+    };
+    xhr.onload = () => {
+      const contentType = xhr.getResponseHeader('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        if (xhr.status === 413) {
+          resolve({ ok: false, needsSmallerChunks: true });
+          return;
+        }
+        resolve({ ok: false, offline: true });
+        return;
+      }
+      try {
+        const data = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) {
+          onChunkProgress(chunkBlob.size);
+          resolve({ ok: true });
+          return;
+        }
+        const errMsg = String(data?.error || '');
+        if (xhr.status === 413 || /post_max_size|upload_max_filesize|exceeds server/i.test(errMsg)) {
+          resolve({ ok: false, needsSmallerChunks: true, serverError: errMsg });
+          return;
+        }
+        resolve({ ok: false, serverError: errMsg || `Server chunk upload failed (HTTP ${xhr.status})` });
+      } catch {
+        resolve({ ok: false, offline: true });
+      }
+    };
+    xhr.onerror = () => resolve({ ok: false, offline: true });
 
     const formData = new FormData();
     formData.append('uploadId', uploadId);
     formData.append('chunkIndex', String(chunkIndex));
     formData.append('totalChunks', String(totalChunks));
-    formData.append('fileName', file.name);
-    formData.append('chunk', chunkBlob, file.name);
-
-    const res = await fetch('./api.php?action=upload_chunk', {
-      method: 'POST',
-      body: formData
-    });
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      if (res.status === 413) {
-        return { url: null, serverError: 'Server rejected upload chunk (HTTP 413 payload limit)' };
-      }
-      return { url: null, offline: true };
-    }
-    const data = await res.json();
-    if (!res.ok || !data || !data.ok) {
-      return { url: null, serverError: data?.error || `Server chunk upload failed (HTTP ${res.status})` };
-    }
-    if (chunkIndex === totalChunks - 1 && typeof data.url === 'string' && data.url.trim() !== '') {
-      return { url: data.url.trim() };
-    }
-  }
-
-  return { url: null, serverError: 'Upload completed without returning a file URL' };
+    formData.append('fileName', fileName);
+    formData.append('chunk', chunkBlob, fileName);
+    xhr.send(formData);
+  });
 };
 
-const uploadFileToServer = async (file: File): Promise<UploadResult> => {
+const uploadFileInChunks = async (
+  file: File,
+  chunkSize = PARALLEL_CHUNK_BYTES,
+  onProgress?: (percent: number) => void
+): Promise<UploadResult> => {
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+  const uploadId = createUploadSessionId();
+  const chunkLoadedBytes = new Array<number>(totalChunks).fill(0);
+
+  const reportAggregateProgress = () => {
+    if (!onProgress || file.size <= 0) return;
+    const totalLoaded = chunkLoadedBytes.reduce((sum, val) => sum + val, 0);
+    onProgress(Math.min(99, Math.round((totalLoaded / file.size) * 100)));
+  };
+
+  // Probe chunk 0 first so any proxy payload limit (HTTP 413) is detected immediately
+  const sendChunkWithRetry = async (chunkIndex: number) => {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const chunkBlob = file.slice(start, end);
+
+    let lastRes: { ok: boolean; needsSmallerChunks?: boolean; serverError?: string; offline?: boolean } = {
+      ok: false,
+      offline: true
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      chunkLoadedBytes[chunkIndex] = 0;
+      lastRes = await uploadSingleChunkXHR(
+        uploadId,
+        chunkIndex,
+        totalChunks,
+        file.name,
+        chunkBlob,
+        (loaded) => {
+          chunkLoadedBytes[chunkIndex] = loaded;
+          reportAggregateProgress();
+        }
+      );
+      if (lastRes.ok || lastRes.needsSmallerChunks) {
+        return lastRes;
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+      }
+    }
+    return lastRes;
+  };
+
+  const firstResult = await sendChunkWithRetry(0);
+  if (!firstResult.ok) {
+    if (firstResult.needsSmallerChunks) {
+      const nextSmallerSize = FALLBACK_CHUNK_SIZES.find((size) => size < chunkSize);
+      if (nextSmallerSize) {
+        return await uploadFileInChunks(file, nextSmallerSize, onProgress);
+      }
+      return { url: null, serverError: 'Server rejected upload chunk (HTTP 413 payload limit)' };
+    }
+    if (firstResult.offline) {
+      return { url: null, offline: true };
+    }
+    return { url: null, serverError: firstResult.serverError || 'Server chunk upload failed' };
+  }
+
+  let nextChunkIndex = 1;
+  let failureResult: UploadResult | null = null;
+  const workerCount = Math.min(PARALLEL_UPLOAD_CONCURRENCY, Math.max(1, totalChunks - 1));
+
+  const runWorker = async () => {
+    while (!failureResult) {
+      const currentIndex = nextChunkIndex++;
+      if (currentIndex >= totalChunks) break;
+
+      const chunkRes = await sendChunkWithRetry(currentIndex);
+      if (!chunkRes.ok) {
+        failureResult = chunkRes.offline
+          ? { url: null, offline: true }
+          : { url: null, serverError: chunkRes.serverError || 'Server chunk upload failed' };
+        break;
+      }
+    }
+  };
+
+  if (totalChunks > 1) {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  if (failureResult) {
+    return failureResult;
+  }
+
+  if (onProgress) onProgress(99);
+
+  const finalizeRes = await fetch('./api.php?action=finalize_upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      uploadId,
+      totalChunks,
+      fileName: file.name
+    })
+  });
+  const contentType = finalizeRes.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return { url: null, offline: true };
+  }
+  const finalizeData = await finalizeRes.json();
+  if (!finalizeRes.ok || !finalizeData || !finalizeData.ok || typeof finalizeData.url !== 'string' || finalizeData.url.trim() === '') {
+    return { url: null, serverError: finalizeData?.error || `Failed saving video (HTTP ${finalizeRes.status})` };
+  }
+
+  if (onProgress) onProgress(100);
+  return { url: finalizeData.url.trim() };
+};
+
+const uploadFileToServer = async (
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<UploadResult> => {
   if (file.size > MAX_UPLOAD_BYTES) {
-    return { url: null, serverError: 'File exceeds maximum 100 MB upload limit' };
+    return { url: null, serverError: 'File exceeds maximum 500 MB upload limit' };
   }
 
   try {
-    if (file.size > CHUNK_UPLOAD_BYTES) {
-      return await uploadFileInChunks(file, CHUNK_UPLOAD_BYTES);
-    }
-
-    const formData = new FormData();
-    formData.append('file', file);
-    const res = await fetch('./api.php?action=upload', {
-      method: 'POST',
-      body: formData
-    });
-    if (res.status === 413 && file.size > 256 * 1024) {
-      return await uploadFileInChunks(file, 256 * 1024);
-    }
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      if (res.status === 413) {
+    if (file.size <= DIRECT_UPLOAD_MAX_BYTES) {
+      const direct = await uploadSingleRequest(file, onProgress);
+      if (direct.needsChunkFallback && file.size > FALLBACK_CHUNK_SIZES[FALLBACK_CHUNK_SIZES.length - 1]) {
+        if (onProgress) onProgress(0);
+        return await uploadFileInChunks(file, PARALLEL_CHUNK_BYTES, onProgress);
+      }
+      if (direct.needsChunkFallback) {
         return { url: null, serverError: 'File exceeds server upload size limit (HTTP 413)' };
       }
-      return { url: null, offline: true };
+      return direct;
     }
-    const data = await res.json();
-    if (res.ok && data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
-      return { url: data.url.trim() };
-    }
-    if (res.status === 413 && file.size > 256 * 1024) {
-      return await uploadFileInChunks(file, 256 * 1024);
-    }
-    return { url: null, serverError: data?.error || `Server upload failed (HTTP ${res.status})` };
+
+    return await uploadFileInChunks(file, PARALLEL_CHUNK_BYTES, onProgress);
   } catch {
     return { url: null, offline: true };
   }
@@ -464,7 +631,13 @@ export default function App() {
     return '';
   });
   const [uploadingHeroVideo, setUploadingHeroVideo] = useState(false);
+  const [heroVideoProgress, setHeroVideoProgress] = useState<number | null>(null);
+  const [heroVideoReady, setHeroVideoReady] = useState(false);
   const heroVideoBlobUrlRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    setHeroVideoReady(false);
+  }, [heroBgVideo]);
 
   useEffect(() => {
     let active = true;
@@ -500,8 +673,9 @@ export default function App() {
       return;
     }
     setUploadingHeroVideo(true);
+    setHeroVideoProgress(0);
     try {
-      const result = await uploadFileToServer(file);
+      const result = await uploadFileToServer(file, (pct) => setHeroVideoProgress(pct));
       if (result.url) {
         try {
           await clearHeroVideoFromIDB();
@@ -515,8 +689,13 @@ export default function App() {
         setHeroBgVideo(result.url);
         localStorage.setItem('safari_dynamic_hero_video', result.url);
         localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
-        markConfigDirty();
-        triggerAdminStatus('🎬 Hero video uploaded! Click "Sync to Live" to publish.');
+        const savedLive = await syncToLiveSite({ heroBgVideo: result.url }, true);
+        if (savedLive) {
+          triggerAdminStatus('🎬 Hero video uploaded & saved to live site!');
+        } else {
+          markConfigDirty();
+          triggerAdminStatus('🎬 Hero video uploaded! Click "Sync to Live" to publish.');
+        }
         return;
       }
 
@@ -540,6 +719,7 @@ export default function App() {
       triggerAdminStatus('⚠️ Failed to store video in browser storage.');
     } finally {
       setUploadingHeroVideo(false);
+      setHeroVideoProgress(null);
     }
   };
 
@@ -581,6 +761,7 @@ export default function App() {
     return '';
   });
   const [uploadingUpdatesVideo, setUploadingUpdatesVideo] = useState(false);
+  const [updatesVideoProgress, setUpdatesVideoProgress] = useState<number | null>(null);
   const updatesVideoBlobUrlRef = React.useRef<string | null>(null);
 
   useEffect(() => {
@@ -616,8 +797,9 @@ export default function App() {
       return;
     }
     setUploadingUpdatesVideo(true);
+    setUpdatesVideoProgress(0);
     try {
-      const result = await uploadFileToServer(file);
+      const result = await uploadFileToServer(file, (pct) => setUpdatesVideoProgress(pct));
       if (result.url) {
         try {
           await clearUpdatesVideoFromIDB();
@@ -630,8 +812,13 @@ export default function App() {
         }
         setUpdatesVideoUrl(result.url);
         localStorage.setItem('safari_dynamic_updates_video', result.url);
-        markConfigDirty();
-        triggerAdminStatus('🎬 "Our Hotel Tour And Updates" video uploaded to server!');
+        const savedLive = await syncToLiveSite({ updatesVideoUrl: result.url }, true);
+        if (savedLive) {
+          triggerAdminStatus('🎬 Hotel Tour video uploaded & saved to live site!');
+        } else {
+          markConfigDirty();
+          triggerAdminStatus('🎬 Tour video uploaded! Click "Sync to Live" to publish.');
+        }
         return;
       }
 
@@ -654,6 +841,7 @@ export default function App() {
       triggerAdminStatus('⚠️ Failed to store video in browser storage.');
     } finally {
       setUploadingUpdatesVideo(false);
+      setUpdatesVideoProgress(null);
     }
   };
 
@@ -947,19 +1135,24 @@ export default function App() {
     };
   }, []);
 
-  // Explicitly sync current cPanel configuration to ./api.php (live site) only when clicked
-  const syncToLiveSite = async () => {
-    if (syncStatus === 'syncing') return;
+  // Explicitly sync current cPanel configuration to ./api.php (live site)
+  const syncToLiveSite = async (
+    overrides?: { heroBgVideo?: string; updatesVideoUrl?: string },
+    silentStatus = false
+  ): Promise<boolean> => {
+    if (syncStatus === 'syncing') return false;
     setSyncStatus('syncing');
     const sanitizeMediaField = (val: string) => (val.startsWith('blob:') ? '' : val);
+    const resolvedHeroVideo = overrides?.heroBgVideo !== undefined ? overrides.heroBgVideo : heroBgVideo;
+    const resolvedUpdatesVideo = overrides?.updatesVideoUrl !== undefined ? overrides.updatesVideoUrl : updatesVideoUrl;
     const fullConfig = {
       rooms,
       galleryItems,
       amenities,
       testimonials,
       heroBgImage: sanitizeMediaField(heroBgImage),
-      heroBgVideo: sanitizeMediaField(heroBgVideo),
-      updatesVideoUrl: sanitizeMediaField(updatesVideoUrl),
+      heroBgVideo: sanitizeMediaField(resolvedHeroVideo),
+      updatesVideoUrl: sanitizeMediaField(resolvedUpdatesVideo),
       brandLogoImage: brandLogoImage ? sanitizeMediaField(brandLogoImage) : SAFARI_LODGE_LOGO,
       diningPhotos: diningPhotos.map(sanitizeMediaField),
       instagramUrl,
@@ -978,20 +1171,31 @@ export default function App() {
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
         setSyncStatus('offline');
-        triggerAdminStatus('⚠️ PHP server not detected — changes kept in this browser only.');
-        return;
+        if (!silentStatus) {
+          triggerAdminStatus('⚠️ PHP server not detected — changes kept in this browser only.');
+        }
+        return false;
       }
       const data = await res.json();
       if (res.ok && data && data.ok) {
         setSyncStatus('synced');
-        triggerAdminStatus('✅ Changes synced to live site!');
+        if (!silentStatus) {
+          triggerAdminStatus('✅ Changes synced to live site!');
+        }
+        return true;
       } else {
         setSyncStatus('unsynced');
-        triggerAdminStatus(`⚠️ Live sync failed: ${data?.error || `HTTP ${res.status}`}`);
+        if (!silentStatus) {
+          triggerAdminStatus(`⚠️ Live sync failed: ${data?.error || `HTTP ${res.status}`}`);
+        }
+        return false;
       }
     } catch {
       setSyncStatus('offline');
-      triggerAdminStatus('⚠️ Could not reach live server — changes kept in browser draft.');
+      if (!silentStatus) {
+        triggerAdminStatus('⚠️ Could not reach live server — changes kept in browser draft.');
+      }
+      return false;
     }
   };
 
@@ -1636,8 +1840,12 @@ export default function App() {
     setReviewsIndex((prev) => (prev === testimonials.length - 1 ? 0 : prev + 1));
   };
 
-  const hasHeroMedia = Boolean((heroBgImage && heroBgImage.trim()) || (heroBgVideo && heroBgVideo.trim()));
-  const useLightHeader = isScrolled || !hasHeroMedia;
+  const hasHeroImage = Boolean(heroBgImage && heroBgImage.trim());
+  const hasHeroVideo = Boolean(heroBgVideo && heroBgVideo.trim());
+  const hasHeroMedia = hasHeroImage || hasHeroVideo;
+  const heroVideoIsYoutube = hasHeroVideo && resolveHeroVideoMedia(heroBgVideo).isYoutube;
+  const isHeroMediaVisible = hasHeroImage || (hasHeroVideo && (heroVideoIsYoutube || heroVideoReady));
+  const useLightHeader = isScrolled || !isHeroMediaVisible;
 
   return (
     <div className="min-h-screen bg-warm-white text-teal-dark font-sans selection:bg-brass selection:text-teal-dark antialiased w-full overflow-x-hidden">
@@ -1725,7 +1933,7 @@ export default function App() {
       </header>
 
       {/* HERO SECTION */}
-      <section id="home" className={`relative min-h-screen pt-36 md:pt-40 pb-24 md:pb-36 flex items-center justify-center overflow-hidden group ${hasHeroMedia ? 'bg-teal-dark' : 'bg-white border-b border-brass/20'}`}>
+      <section id="home" className="relative min-h-screen pt-36 md:pt-40 pb-24 md:pb-36 flex items-center justify-center overflow-hidden group bg-white border-b border-brass/20">
         
         {/* Parallax Background Imagery / Video */}
         {hasHeroMedia && (
@@ -1754,6 +1962,15 @@ export default function App() {
               return (
                 <video
                   key={heroMedia.src}
+                  ref={(el) => {
+                    if (el) {
+                      el.defaultMuted = true;
+                      el.muted = true;
+                      if (el.paused) {
+                        el.play().catch(() => {});
+                      }
+                    }
+                  }}
                   src={heroMedia.src}
                   poster={heroBgImage || undefined}
                   autoPlay
@@ -1761,10 +1978,17 @@ export default function App() {
                   muted
                   playsInline
                   preload="auto"
+                  onLoadedData={() => setHeroVideoReady(true)}
+                  onCanPlay={() => setHeroVideoReady(true)}
+                  onPlaying={() => setHeroVideoReady(true)}
+                  onError={() => setHeroVideoReady(false)}
                   className="absolute inset-0 w-full h-full object-cover opacity-100"
                 />
               );
             })()}
+            {isHeroMediaVisible && (
+              <div className="absolute inset-0 bg-black/25 pointer-events-none" />
+            )}
           </div>
         )}
 
@@ -1787,7 +2011,7 @@ export default function App() {
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 1, delay: 0.3 }}
-              className={`font-serif text-5xl md:text-7xl lg:text-8xl font-medium leading-[1.05] tracking-tight ${hasHeroMedia ? 'text-warm-white text-shadow' : 'text-teal-dark'}`}
+              className={`font-serif text-5xl md:text-7xl lg:text-8xl font-medium leading-[1.05] tracking-tight ${isHeroMediaVisible ? 'text-warm-white text-shadow' : 'text-teal-dark'}`}
             >
               Safari Wildlife <br className="hidden sm:inline" />
               <span className="text-brass italic">Lodge & Camp</span>
@@ -1797,7 +2021,7 @@ export default function App() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               transition={{ duration: 1, delay: 0.6 }}
-              className={`max-w-xl mx-auto text-sm md:text-base tracking-wide font-normal ${hasHeroMedia ? 'text-warm-white/85' : 'text-teal-dark/75'}`}
+              className={`max-w-xl mx-auto text-sm md:text-base tracking-wide font-normal ${isHeroMediaVisible ? 'text-warm-white/90' : 'text-teal-dark/75'}`}
             >
               Stay Close to Nature, Closer to Adventure. Experience the pristine beauty of Chitwan National Park with our comfortable rustic rooms and warm, local hospitality.
             </motion.p>
@@ -1818,7 +2042,7 @@ export default function App() {
               </button>
               <a
                 href="#suites"
-                className={`w-full sm:flex-1 px-8 py-4 sm:py-5 font-serif font-bold text-lg sm:text-xl uppercase tracking-widest rounded-lg transition-all border ${hasHeroMedia ? 'bg-warm-white/10 hover:bg-warm-white text-warm-white hover:text-teal-dark border-warm-white/30' : 'bg-white hover:bg-teal-dark text-teal-dark hover:text-warm-white border-teal-dark/25'}`}
+                className={`w-full sm:flex-1 px-8 py-4 sm:py-5 font-serif font-bold text-lg sm:text-xl uppercase tracking-widest rounded-lg transition-all border ${isHeroMediaVisible ? 'bg-warm-white/15 hover:bg-warm-white text-warm-white hover:text-teal-dark border-warm-white/35' : 'bg-white hover:bg-teal-dark text-teal-dark hover:text-warm-white border-teal-dark/25'}`}
               >
                 View Our Rooms
               </a>
@@ -1833,25 +2057,25 @@ export default function App() {
             className="flex items-center justify-center gap-4 sm:gap-8 pt-10 max-w-4xl mx-auto flex-nowrap overflow-x-auto scrollbar-none px-6"
           >
             {/* Bubble 1: Wifi */}
-            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
+            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${isHeroMediaVisible ? 'bg-black/40 backdrop-blur-md' : 'bg-white'}`}>
               <Wifi className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${isHeroMediaVisible ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Wifi
               </span>
             </div>
 
             {/* Bubble 2: Free Parking */}
-            <div className={`border border-brass/45 hover:border-brass px-4 py-1.5 rounded-xl flex items-center gap-2.5 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
+            <div className={`border border-brass/45 hover:border-brass px-4 py-1.5 rounded-xl flex items-center gap-2.5 transition-all duration-300 shadow-sm group shrink-0 ${isHeroMediaVisible ? 'bg-black/40 backdrop-blur-md' : 'bg-white'}`}>
               <Car className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono text-left leading-tight ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono text-left leading-tight ${isHeroMediaVisible ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Free<br />Parking
               </span>
             </div>
 
             {/* Bubble 3: Breakfast */}
-            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${hasHeroMedia ? 'bg-[#09321f]/65 backdrop-blur-md' : 'bg-white'}`}>
+            <div className={`border border-brass/45 hover:border-brass px-4 py-2 rounded-xl flex items-center gap-2 transition-all duration-300 shadow-sm group shrink-0 ${isHeroMediaVisible ? 'bg-black/40 backdrop-blur-md' : 'bg-white'}`}>
               <Utensils className="w-4 h-4 text-brass group-hover:scale-110 transition-transform duration-300" />
-              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${hasHeroMedia ? 'text-warm-white' : 'text-teal-dark'}`}>
+              <span className={`text-[10px] sm:text-xs font-semibold tracking-widest uppercase font-mono ${isHeroMediaVisible ? 'text-warm-white' : 'text-teal-dark'}`}>
                 Breakfast
               </span>
             </div>
@@ -1861,7 +2085,7 @@ export default function App() {
 
         {/* Elegant bottom section divider indicator */}
         <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-10 animate-bounce hidden lg:block">
-          <a href="#highlights" className={`hover:text-brass transition-colors ${hasHeroMedia ? 'text-warm-white/60' : 'text-teal-dark/50'}`} title="Scroll down">
+          <a href="#highlights" className={`hover:text-brass transition-colors ${isHeroMediaVisible ? 'text-warm-white/70' : 'text-teal-dark/50'}`} title="Scroll down">
             <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 14l-7 7m0 0l-7-7m7 7V3" />
             </svg>
@@ -3119,7 +3343,7 @@ export default function App() {
 
               <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
                 <button
-                  onClick={syncToLiveSite}
+                  onClick={() => syncToLiveSite()}
                   disabled={syncStatus === 'syncing'}
                   className={`px-2.5 sm:px-3 py-1 rounded text-[10px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 transition cursor-pointer border disabled:opacity-60 disabled:cursor-wait ${
                     syncStatus === 'unsynced'
@@ -4164,9 +4388,13 @@ export default function App() {
                             />
                             <Video className={`w-7 h-7 mb-2 text-brass group-hover:scale-110 transition-all ${uploadingHeroVideo ? 'animate-bounce' : ''}`} />
                             <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
-                              {uploadingHeroVideo ? 'SAVING VIDEO...' : 'UPLOAD BACKGROUND VIDEO'}
+                              {uploadingHeroVideo
+                                ? heroVideoProgress === 99
+                                  ? 'SAVING VIDEO TO SITE...'
+                                  : `UPLOADING VIDEO${heroVideoProgress !== null ? ` (${heroVideoProgress}%)` : '...'}`
+                                : 'UPLOAD BACKGROUND VIDEO'}
                             </span>
-                            <span className="text-[9px] text-zinc-400 font-mono mt-1">MP4, WebM, MOV supported • Autoplays muted in loop</span>
+                            <span className="text-[9px] text-zinc-400 font-mono mt-1">MP4, WebM, MOV up to 500 MB • Autoplays muted in loop</span>
                           </div>
 
                           <div className="space-y-1">
@@ -4348,9 +4576,13 @@ export default function App() {
                           />
                           <Video className={`w-8 h-8 mb-2.5 text-brass group-hover:scale-110 transition-all ${uploadingUpdatesVideo ? 'animate-bounce' : ''}`} />
                           <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
-                            {uploadingUpdatesVideo ? 'SAVING VIDEO...' : 'UPLOAD VIDEO FROM DEVICE'}
+                            {uploadingUpdatesVideo
+                              ? updatesVideoProgress === 99
+                                ? 'SAVING VIDEO TO SITE...'
+                                : `UPLOADING VIDEO${updatesVideoProgress !== null ? ` (${updatesVideoProgress}%)` : '...'}`
+                              : 'UPLOAD VIDEO FROM DEVICE'}
                           </span>
-                          <span className="text-[9px] text-zinc-400 font-mono mt-1.5">Supports MP4, WebM, MOV video files</span>
+                          <span className="text-[9px] text-zinc-400 font-mono mt-1.5">MP4, WebM, MOV up to 500 MB • Fast parallel upload</span>
                         </div>
                         <div className="space-y-1">
                           <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-medium">Or paste direct video URL (MP4 / WebM / YouTube):</label>

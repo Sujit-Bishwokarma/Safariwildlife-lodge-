@@ -1,7 +1,7 @@
 <?php
-@ini_set('max_execution_time', '300');
-@ini_set('max_input_time', '300');
-@ini_set('memory_limit', '256M');
+@ini_set('max_execution_time', '600');
+@ini_set('max_input_time', '600');
+@ini_set('memory_limit', '512M');
 
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
@@ -53,7 +53,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 $configFile = __DIR__ . '/site_config.json';
 $uploadsDir = __DIR__ . '/uploads';
 $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif', 'jfif', 'mp4', 'webm', 'mov', 'm4v', 'ogg'];
-$maxUploadBytes = 100 * 1024 * 1024; // 100 MB
+$maxUploadBytes = 500 * 1024 * 1024; // 500 MB
 
 function respond($status, $data) {
     http_response_code($status);
@@ -119,7 +119,7 @@ if ($method === 'POST' && $action === 'upload_chunk') {
     if (!preg_match('/^[a-f0-9]{16,32}$/', $uploadId)) {
         respond(400, ['ok' => false, 'error' => 'Invalid upload session ID']);
     }
-    if ($totalChunks < 1 || $totalChunks > 256 || $chunkIndex < 0 || $chunkIndex >= $totalChunks) {
+    if ($totalChunks < 1 || $totalChunks > 2048 || $chunkIndex < 0 || $chunkIndex >= $totalChunks) {
         respond(400, ['ok' => false, 'error' => 'Invalid chunk metadata']);
     }
     if (!isset($_FILES['chunk'])) {
@@ -142,62 +142,109 @@ if ($method === 'POST' && $action === 'upload_chunk') {
 
     ensureUploadsDirWritable($uploadsDir);
 
-    // Clean stale partial uploads older than 1 hour
-    $staleParts = @glob($uploadsDir . '/.part_*');
-    if (is_array($staleParts)) {
-        $cutoff = time() - 3600;
-        foreach ($staleParts as $staleFile) {
+    // Clean stale temporary partial/chunk files older than 2 hours once at start
+    if ($chunkIndex === 0) {
+        $staleFiles = array_merge(
+            @glob($uploadsDir . '/.part_*') ?: [],
+            @glob($uploadsDir . '/.chunk_*') ?: []
+        );
+        $cutoff = time() - 7200;
+        foreach ($staleFiles as $staleFile) {
             if (@is_file($staleFile) && @filemtime($staleFile) < $cutoff) {
                 @unlink($staleFile);
             }
         }
     }
 
-    $partPath = $uploadsDir . '/.part_' . $uploadId;
-    if ($chunkIndex > 0 && !is_file($partPath)) {
-        respond(400, ['ok' => false, 'error' => 'Upload session expired or missing']);
-    }
-
-    $currentSize = ($chunkIndex > 0 && is_file($partPath)) ? (int)@filesize($partPath) : 0;
     $chunkSize = (int)($_FILES['chunk']['size'] ?? 0);
-    if ($currentSize + $chunkSize > $maxUploadBytes) {
-        @unlink($partPath);
-        respond(413, ['ok' => false, 'error' => 'File exceeds maximum 100 MB upload limit']);
+    if ($chunkSize <= 0 || $chunkSize > $maxUploadBytes) {
+        respond(413, ['ok' => false, 'error' => 'Invalid chunk size or exceeds maximum 500 MB limit']);
     }
 
-    if (!is_uploaded_file($_FILES['chunk']['tmp_name'])) {
-        respond(400, ['ok' => false, 'error' => 'Invalid uploaded chunk']);
+    $chunkPath = $uploadsDir . '/.chunk_' . $uploadId . '_' . $chunkIndex;
+    if (!is_uploaded_file($_FILES['chunk']['tmp_name']) || !@move_uploaded_file($_FILES['chunk']['tmp_name'], $chunkPath)) {
+        respond(500, ['ok' => false, 'error' => 'Unable to store uploaded chunk in uploads/']);
     }
 
-    $in = @fopen($_FILES['chunk']['tmp_name'], 'rb');
-    $out = @fopen($partPath, $chunkIndex === 0 ? 'wb' : 'ab');
-    if (!$in || !$out) {
-        if ($in) @fclose($in);
-        if ($out) @fclose($out);
-        respond(500, ['ok' => false, 'error' => 'Unable to write uploaded chunk into uploads/']);
+    respond(200, ['ok' => true, 'chunkIndex' => $chunkIndex, 'size' => $chunkSize]);
+}
+
+if ($method === 'POST' && $action === 'finalize_upload') {
+    $rawInput = file_get_contents('php://input');
+    $payload = json_decode($rawInput ?: '', true);
+    if (!is_array($payload)) {
+        $payload = $_POST;
     }
 
-    @flock($out, LOCK_EX);
-    $copied = @stream_copy_to_stream($in, $out);
-    @flock($out, LOCK_UN);
-    @fclose($in);
-    @fclose($out);
+    $uploadId = isset($payload['uploadId']) ? trim((string)$payload['uploadId']) : '';
+    $totalChunks = isset($payload['totalChunks']) ? (int)$payload['totalChunks'] : 0;
+    $originalName = isset($payload['fileName']) ? basename((string)$payload['fileName']) : '';
 
-    if ($copied === false) {
-        @unlink($partPath);
-        respond(500, ['ok' => false, 'error' => 'Failed writing chunk data to disk']);
+    if (!preg_match('/^[a-f0-9]{16,32}$/', $uploadId)) {
+        respond(400, ['ok' => false, 'error' => 'Invalid upload session ID']);
+    }
+    if ($totalChunks < 1 || $totalChunks > 2048) {
+        respond(400, ['ok' => false, 'error' => 'Invalid chunk count']);
     }
 
-    if ($chunkIndex < $totalChunks - 1) {
-        respond(200, ['ok' => true, 'chunkIndex' => $chunkIndex, 'complete' => false]);
+    $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+    if (!in_array($ext, $allowedExts, true)) {
+        respond(400, ['ok' => false, 'error' => 'Unsupported file extension: .' . $ext]);
+    }
+
+    ensureUploadsDirWritable($uploadsDir);
+
+    $chunkPaths = [];
+    $totalSize = 0;
+    for ($i = 0; $i < $totalChunks; $i++) {
+        $chunkPath = $uploadsDir . '/.chunk_' . $uploadId . '_' . $i;
+        if (!is_file($chunkPath)) {
+            respond(400, ['ok' => false, 'error' => "Missing chunk {$i} of {$totalChunks}"]);
+        }
+        $totalSize += (int)@filesize($chunkPath);
+        if ($totalSize > $maxUploadBytes) {
+            foreach ($chunkPaths as $cp) {
+                @unlink($cp);
+            }
+            @unlink($chunkPath);
+            respond(413, ['ok' => false, 'error' => 'File exceeds maximum 500 MB upload limit']);
+        }
+        $chunkPaths[] = $chunkPath;
     }
 
     $finalName = buildFinalMediaName($originalName, $ext);
     $targetPath = $uploadsDir . '/' . $finalName;
-    if (!@rename($partPath, $targetPath)) {
-        @unlink($partPath);
-        respond(500, ['ok' => false, 'error' => 'Failed to finalize uploaded file in uploads/']);
+
+    if ($totalChunks === 1) {
+        if (!@rename($chunkPaths[0], $targetPath)) {
+            @unlink($chunkPaths[0]);
+            respond(500, ['ok' => false, 'error' => 'Failed to save uploaded file in uploads/']);
+        }
+        respond(200, ['ok' => true, 'complete' => true, 'url' => './uploads/' . $finalName]);
     }
+
+    $out = @fopen($targetPath, 'wb');
+    if (!$out) {
+        respond(500, ['ok' => false, 'error' => 'Unable to create finalized file in uploads/']);
+    }
+
+    foreach ($chunkPaths as $chunkPath) {
+        $in = @fopen($chunkPath, 'rb');
+        if (!$in) {
+            @fclose($out);
+            @unlink($targetPath);
+            respond(500, ['ok' => false, 'error' => 'Failed reading uploaded chunk from uploads/']);
+        }
+        $copied = @stream_copy_to_stream($in, $out);
+        @fclose($in);
+        @unlink($chunkPath);
+        if ($copied === false) {
+            @fclose($out);
+            @unlink($targetPath);
+            respond(500, ['ok' => false, 'error' => 'Failed assembling uploaded video file']);
+        }
+    }
+    @fclose($out);
 
     respond(200, ['ok' => true, 'complete' => true, 'url' => './uploads/' . $finalName]);
 }
@@ -233,7 +280,7 @@ if ($method === 'POST' && $action === 'upload') {
 
     $fileSize = (int)($_FILES['file']['size'] ?? 0);
     if ($fileSize > $maxUploadBytes) {
-        respond(413, ['ok' => false, 'error' => 'File exceeds maximum 100 MB upload limit']);
+        respond(413, ['ok' => false, 'error' => 'File exceeds maximum 500 MB upload limit']);
     }
 
     $finalName = buildFinalMediaName($originalName, $ext);
