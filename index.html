@@ -6,12 +6,14 @@
     <title>Safari Wildlife Lodge &amp; Camp | Chitwan, Ratnanagar</title>
     <meta
       name="description"
-      content="Stay Close to Nature, Closer to Adventure at Safari Wildlife Lodge & Camp. Experience comfortable accommodations and warm hospitality in Chitwan, Ratnanagar."
+      content="Safari Wildlife Lodge & Camp in Chitwan, Ratnanagar—owned by Bishnu Kumar Chhetri and managed by his son Bishwash Chhetri. Book your stay."
     />
     <meta
       name="keywords"
-      content="Safari Wildlife Lodge and Camp, Chitwan hotel, Sauraha resort, Chitwan National Park lodge, Ratnanagar accommodation, wildlife safari Nepal"
+      content="Safari Wildlife Lodge and Camp, Bishnu Kumar Chhetri, Bishwash Chhetri, Chitwan hotel, Sauraha resort, Chitwan National Park lodge, Ratnanagar accommodation, wildlife safari Nepal"
     />
+    <meta name="author" content="Bishnu Kumar Chhetri, Bishwash Chhetri - Safari Wildlife Lodge & Camp" />
+    <meta name="owner" content="Bishnu Kumar Chhetri" />
     <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
     <meta name="theme-color" content="#0F2A24" />
 
@@ -21,7 +23,7 @@
     <meta property="og:title" content="Safari Wildlife Lodge & Camp | Chitwan, Ratnanagar" />
     <meta
       property="og:description"
-      content="Stay Close to Nature, Closer to Adventure at Safari Wildlife Lodge & Camp. Experience comfortable accommodations and warm hospitality in Chitwan, Ratnanagar."
+      content="Safari Wildlife Lodge & Camp in Chitwan, Ratnanagar—owned by Bishnu Kumar Chhetri and managed by his son Bishwash Chhetri. Book your stay."
     />
     <meta property="og:locale" content="en_US" />
 
@@ -30,45 +32,123 @@
     <meta name="twitter:title" content="Safari Wildlife Lodge & Camp | Chitwan, Ratnanagar" />
     <meta
       name="twitter:description"
-      content="Stay Close to Nature, Closer to Adventure at Safari Wildlife Lodge & Camp. Experience comfortable accommodations and warm hospitality in Chitwan, Ratnanagar."
+      content="Safari Wildlife Lodge & Camp in Chitwan, Ratnanagar—owned by Bishnu Kumar Chhetri and managed by his son Bishwash Chhetri. Book your stay."
     />
+    <meta id="og-image-meta" property="og:image" content="/logo-512x512.png" />
+    <meta property="og:image:width" content="512" />
+    <meta property="og:image:height" content="512" />
+    <meta property="og:image:alt" content="Safari Wildlife Lodge & Camp Logo" />
+    <meta id="twitter-image-meta" name="twitter:image" content="/logo-512x512.png" />
 
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" sizes="any" />
+    <link id="favicon-link" rel="icon" type="image/png" sizes="48x48" href="/favicon-48x48.png" />
+    <link rel="icon" type="image/png" sizes="96x96" href="/favicon-96x96.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/favicon-192x192.png" />
+    <link id="apple-icon-link" rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
     <link id="canonical-link" rel="canonical" href="" />
     <meta id="og-url-meta" property="og:url" content="" />
-    <script>
-      (function () {
-        var url = window.location.origin + window.location.pathname;
-        var canonical = document.getElementById('canonical-link');
-        var ogUrl = document.getElementById('og-url-meta');
-        if (canonical) canonical.setAttribute('href', url);
-        if (ogUrl) ogUrl.setAttribute('content', url);
-      })();
-    </script>
 
-    <!-- Schema.org Structured Data for Local Search & Rich Snippets -->
-    <script type="application/ld+json">
+    <!-- Schema.org Structured Data for Search Engines & AI Discovery -->
+    <script id="lodging-jsonld" type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "LodgingBusiness",
-        "name": "Safari Wildlife Lodge & Camp",
-        "description": "Stay Close to Nature, Closer to Adventure at Safari Wildlife Lodge & Camp. Experience comfortable accommodations and warm hospitality in Chitwan, Ratnanagar.",
-        "email": "safarilodgechitwan@gmail.com",
-        "telephone": "+977-9700863273",
-        "address": {
-          "@type": "PostalAddress",
-          "streetAddress": "Sauraha, Ratnanagar",
-          "addressLocality": "Ratnanagar",
-          "addressRegion": "Chitwan",
-          "addressCountry": "NP"
-        },
-        "amenityFeature": [
-          { "@type": "LocationFeatureSpecification", "name": "Air Conditioning", "value": true },
-          { "@type": "LocationFeatureSpecification", "name": "Complimentary Wi-Fi", "value": true },
-          { "@type": "LocationFeatureSpecification", "name": "Organic Breakfast", "value": true },
-          { "@type": "LocationFeatureSpecification", "name": "Secure Parking", "value": true },
-          { "@type": "LocationFeatureSpecification", "name": "Airport Transfer", "value": true }
+        "@graph": [
+          {
+            "@type": ["Hotel", "LodgingBusiness"],
+            "@id": "#hotel",
+            "name": "Safari Wildlife Lodge & Camp",
+            "url": "/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "/logo-512x512.png",
+              "width": 512,
+              "height": 512
+            },
+            "image": "/logo-512x512.png",
+            "description": "Safari Wildlife Lodge & Camp in Ratnanagar, Chitwan, Nepal is owned by Bishnu Kumar Chhetri and managed by his son Bishwash Chhetri, offering comfortable accommodations, warm hospitality, and guided Chitwan National Park safaris.",
+            "email": "info@safariwildlifecamp.com.np",
+            "telephone": "+977-9700863273",
+            "address": {
+              "@type": "PostalAddress",
+              "streetAddress": "Museum, Bacheuli Road",
+              "addressLocality": "Ratnanagar",
+              "postalCode": "00977",
+              "addressRegion": "Chitwan",
+              "addressCountry": "NP"
+            },
+            "geo": {
+              "@type": "GeoCoordinates",
+              "latitude": 27.5744678,
+              "longitude": 84.4992284
+            },
+            "hasMap": "https://www.google.com/maps/place/Safariwildlife+lodge+and+camp/@27.5744678,84.4992284,17z/data=!4m6!3m5!1s0x3994ef03707a2cd3:0x89f764f394f149c2!8m2!3d27.5744678!4d84.4992284!16s%2Fg%2F11c5sjm13f",
+            "founder": { "@id": "#bishnu-kumar-chhetri" },
+            "employee": [
+              { "@id": "#bishwash-chhetri" }
+            ],
+            "amenityFeature": [
+              { "@type": "LocationFeatureSpecification", "name": "Air Conditioning", "value": true },
+              { "@type": "LocationFeatureSpecification", "name": "Complimentary Wi-Fi", "value": true },
+              { "@type": "LocationFeatureSpecification", "name": "Organic Breakfast", "value": true },
+              { "@type": "LocationFeatureSpecification", "name": "Secure Parking", "value": true },
+              { "@type": "LocationFeatureSpecification", "name": "Airport Transfer", "value": true }
+            ]
+          },
+          {
+            "@type": "Person",
+            "@id": "#bishnu-kumar-chhetri",
+            "name": "Bishnu Kumar Chhetri",
+            "jobTitle": "Owner & Founder",
+            "description": "Owner and founder of Safari Wildlife Lodge & Camp in Ratnanagar, Chitwan, Nepal.",
+            "owns": { "@id": "#hotel" },
+            "worksFor": { "@id": "#hotel" },
+            "children": { "@id": "#bishwash-chhetri" }
+          },
+          {
+            "@type": "Person",
+            "@id": "#bishwash-chhetri",
+            "name": "Bishwash Chhetri",
+            "jobTitle": "Business Manager",
+            "description": "Son of hotel owner Bishnu Kumar Chhetri, managing and handling day-to-day business operations at Safari Wildlife Lodge & Camp.",
+            "worksFor": { "@id": "#hotel" },
+            "parent": { "@id": "#bishnu-kumar-chhetri" }
+          }
         ]
       }
+    </script>
+    <script>
+      (function () {
+        var pageUrl = window.location.origin + window.location.pathname;
+        var logoUrl = new URL('/logo-512x512.png', window.location.origin).href;
+        var canonical = document.getElementById('canonical-link');
+        var ogUrl = document.getElementById('og-url-meta');
+        var ogImg = document.getElementById('og-image-meta');
+        var twImg = document.getElementById('twitter-image-meta');
+        if (canonical) canonical.setAttribute('href', pageUrl);
+        if (ogUrl) ogUrl.setAttribute('content', pageUrl);
+        if (ogImg) ogImg.setAttribute('content', logoUrl);
+        if (twImg) twImg.setAttribute('content', logoUrl);
+        var ldEl = document.getElementById('lodging-jsonld');
+        if (ldEl) {
+          try {
+            var ld = JSON.parse(ldEl.textContent || '{}');
+            var hotelNode = Array.isArray(ld['@graph']) ? ld['@graph'][0] : ld;
+            if (hotelNode) {
+              hotelNode.url = pageUrl;
+              hotelNode.logo = {
+                '@type': 'ImageObject',
+                url: logoUrl,
+                width: 512,
+                height: 512
+              };
+              hotelNode.image = logoUrl;
+            }
+            ldEl.textContent = JSON.stringify(ld);
+          } catch (e) {}
+        }
+      })();
     </script>
   </head>
   <body>
@@ -86,6 +166,7 @@
         data-bisup-form="true"
       >
         <input type="hidden" name="form-name" value="booking-form" />
+        <input type="hidden" name="recipientEmail" value="info@safariwildlifecamp.com.np" />
         <input type="text" name="guestName" id="bisup_guestName" />
         <input type="text" name="contactValue" id="bisup_contactValue" />
         <input type="text" name="checkIn" id="bisup_checkIn" />
@@ -93,6 +174,7 @@
         <input type="number" name="guestsCount" id="bisup_guestsCount" />
         <input type="text" name="roomName" id="bisup_roomName" />
         <input type="text" name="totalPricing" id="bisup_totalPricing" />
+        <input type="text" name="message" id="bisup_message" />
         <button type="submit" id="bisup-submit-btn">Submit Booking</button>
       </form>
     </div>

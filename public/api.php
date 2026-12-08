@@ -1,4 +1,8 @@
 <?php
+@ini_set('max_execution_time', '300');
+@ini_set('max_input_time', '300');
+@ini_set('memory_limit', '256M');
+
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
 function getBaseUrl() {
@@ -48,11 +52,28 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 
 $configFile = __DIR__ . '/site_config.json';
 $uploadsDir = __DIR__ . '/uploads';
+$allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif', 'jfif', 'mp4', 'webm', 'mov', 'm4v', 'ogg'];
+$maxUploadBytes = 100 * 1024 * 1024; // 100 MB
 
 function respond($status, $data) {
     http_response_code($status);
     echo json_encode($data, JSON_UNESCAPED_SLASHES);
     exit;
+}
+
+function buildFinalMediaName($originalName, $ext) {
+    $baseName = preg_replace('/[^a-zA-Z0-9_-]/', '_', pathinfo($originalName, PATHINFO_FILENAME));
+    $baseName = substr($baseName ?: 'media', 0, 48);
+    return date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '_' . $baseName . '.' . $ext;
+}
+
+function ensureUploadsDirWritable($uploadsDir) {
+    if (!is_dir($uploadsDir) && !@mkdir($uploadsDir, 0755, true)) {
+        respond(500, ['ok' => false, 'error' => 'Unable to create uploads directory']);
+    }
+    if (!is_writable($uploadsDir)) {
+        respond(500, ['ok' => false, 'error' => 'Uploads directory is not writable (check cPanel permissions)']);
+    }
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -83,6 +104,104 @@ if ($method === 'GET') {
     respond(200, $output);
 }
 
+if ($method === 'POST' && $action === 'upload_chunk') {
+    $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
+    if ($contentLength > 0 && empty($_FILES) && empty($_POST)) {
+        $postMax = ini_get('post_max_size') ?: 'server limit';
+        respond(413, ['ok' => false, 'error' => "Chunk exceeds server PHP post_max_size ({$postMax})"]);
+    }
+
+    $uploadId = isset($_POST['uploadId']) ? trim((string)$_POST['uploadId']) : '';
+    $chunkIndex = isset($_POST['chunkIndex']) ? (int)$_POST['chunkIndex'] : -1;
+    $totalChunks = isset($_POST['totalChunks']) ? (int)$_POST['totalChunks'] : 0;
+    $originalName = isset($_POST['fileName']) ? basename((string)$_POST['fileName']) : '';
+
+    if (!preg_match('/^[a-f0-9]{16,32}$/', $uploadId)) {
+        respond(400, ['ok' => false, 'error' => 'Invalid upload session ID']);
+    }
+    if ($totalChunks < 1 || $totalChunks > 256 || $chunkIndex < 0 || $chunkIndex >= $totalChunks) {
+        respond(400, ['ok' => false, 'error' => 'Invalid chunk metadata']);
+    }
+    if (!isset($_FILES['chunk'])) {
+        respond(400, ['ok' => false, 'error' => 'Missing file chunk']);
+    }
+
+    $chunkErr = $_FILES['chunk']['error'];
+    if ($chunkErr !== UPLOAD_ERR_OK) {
+        if ($chunkErr === UPLOAD_ERR_INI_SIZE || $chunkErr === UPLOAD_ERR_FORM_SIZE) {
+            $uploadMax = ini_get('upload_max_filesize') ?: 'server limit';
+            respond(413, ['ok' => false, 'error' => "Chunk exceeds server PHP upload_max_filesize ({$uploadMax})"]);
+        }
+        respond(400, ['ok' => false, 'error' => 'Chunk upload failed (error code ' . (int)$chunkErr . ')']);
+    }
+
+    $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
+    if (!in_array($ext, $allowedExts, true)) {
+        respond(400, ['ok' => false, 'error' => 'Unsupported file extension: .' . $ext]);
+    }
+
+    ensureUploadsDirWritable($uploadsDir);
+
+    // Clean stale partial uploads older than 1 hour
+    $staleParts = @glob($uploadsDir . '/.part_*');
+    if (is_array($staleParts)) {
+        $cutoff = time() - 3600;
+        foreach ($staleParts as $staleFile) {
+            if (@is_file($staleFile) && @filemtime($staleFile) < $cutoff) {
+                @unlink($staleFile);
+            }
+        }
+    }
+
+    $partPath = $uploadsDir . '/.part_' . $uploadId;
+    if ($chunkIndex > 0 && !is_file($partPath)) {
+        respond(400, ['ok' => false, 'error' => 'Upload session expired or missing']);
+    }
+
+    $currentSize = ($chunkIndex > 0 && is_file($partPath)) ? (int)@filesize($partPath) : 0;
+    $chunkSize = (int)($_FILES['chunk']['size'] ?? 0);
+    if ($currentSize + $chunkSize > $maxUploadBytes) {
+        @unlink($partPath);
+        respond(413, ['ok' => false, 'error' => 'File exceeds maximum 100 MB upload limit']);
+    }
+
+    if (!is_uploaded_file($_FILES['chunk']['tmp_name'])) {
+        respond(400, ['ok' => false, 'error' => 'Invalid uploaded chunk']);
+    }
+
+    $in = @fopen($_FILES['chunk']['tmp_name'], 'rb');
+    $out = @fopen($partPath, $chunkIndex === 0 ? 'wb' : 'ab');
+    if (!$in || !$out) {
+        if ($in) @fclose($in);
+        if ($out) @fclose($out);
+        respond(500, ['ok' => false, 'error' => 'Unable to write uploaded chunk into uploads/']);
+    }
+
+    @flock($out, LOCK_EX);
+    $copied = @stream_copy_to_stream($in, $out);
+    @flock($out, LOCK_UN);
+    @fclose($in);
+    @fclose($out);
+
+    if ($copied === false) {
+        @unlink($partPath);
+        respond(500, ['ok' => false, 'error' => 'Failed writing chunk data to disk']);
+    }
+
+    if ($chunkIndex < $totalChunks - 1) {
+        respond(200, ['ok' => true, 'chunkIndex' => $chunkIndex, 'complete' => false]);
+    }
+
+    $finalName = buildFinalMediaName($originalName, $ext);
+    $targetPath = $uploadsDir . '/' . $finalName;
+    if (!@rename($partPath, $targetPath)) {
+        @unlink($partPath);
+        respond(500, ['ok' => false, 'error' => 'Failed to finalize uploaded file in uploads/']);
+    }
+
+    respond(200, ['ok' => true, 'complete' => true, 'url' => './uploads/' . $finalName]);
+}
+
 if ($method === 'POST' && $action === 'upload') {
     $contentLength = isset($_SERVER['CONTENT_LENGTH']) ? (int)$_SERVER['CONTENT_LENGTH'] : 0;
     if ($contentLength > 0 && empty($_FILES) && empty($_POST)) {
@@ -103,25 +222,21 @@ if ($method === 'POST' && $action === 'upload') {
         respond(400, ['ok' => false, 'error' => 'File upload failed (error code ' . (int)$uploadError . ')']);
     }
 
-    if (!is_dir($uploadsDir) && !@mkdir($uploadsDir, 0755, true)) {
-        respond(500, ['ok' => false, 'error' => 'Unable to create uploads directory']);
-    }
-
-    if (!is_writable($uploadsDir)) {
-        respond(500, ['ok' => false, 'error' => 'Uploads directory is not writable (check cPanel permissions)']);
-    }
+    ensureUploadsDirWritable($uploadsDir);
 
     $originalName = basename($_FILES['file']['name']);
     $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-    $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif', 'jfif', 'mp4', 'webm', 'mov', 'm4v', 'ogg'];
 
     if (!in_array($ext, $allowedExts, true)) {
         respond(400, ['ok' => false, 'error' => 'Unsupported file extension: .' . $ext]);
     }
 
-    $baseName = preg_replace('/[^a-zA-Z0-9_-]/', '_', pathinfo($originalName, PATHINFO_FILENAME));
-    $baseName = substr($baseName ?: 'media', 0, 48);
-    $finalName = date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '_' . $baseName . '.' . $ext;
+    $fileSize = (int)($_FILES['file']['size'] ?? 0);
+    if ($fileSize > $maxUploadBytes) {
+        respond(413, ['ok' => false, 'error' => 'File exceeds maximum 100 MB upload limit']);
+    }
+
+    $finalName = buildFinalMediaName($originalName, $ext);
     $targetPath = $uploadsDir . '/' . $finalName;
 
     if (!is_uploaded_file($_FILES['file']['tmp_name']) || !@move_uploaded_file($_FILES['file']['tmp_name'], $targetPath)) {
@@ -129,6 +244,70 @@ if ($method === 'POST' && $action === 'upload') {
     }
 
     respond(200, ['ok' => true, 'url' => './uploads/' . $finalName]);
+}
+
+if ($method === 'POST' && $action === 'send_booking') {
+    $rawInput = file_get_contents('php://input');
+    $payload = json_decode($rawInput ?: '', true);
+    if (!is_array($payload)) {
+        $payload = $_POST;
+    }
+    if (!is_array($payload) || empty($payload)) {
+        respond(400, ['ok' => false, 'error' => 'Empty booking payload']);
+    }
+
+    $cleanLine = function ($val) {
+        return trim(preg_replace('/[\r\n]+/', ' ', (string)$val));
+    };
+
+    $to = 'info@safariwildlifecamp.com.np';
+    $bookingId = $cleanLine($payload['bookingId'] ?? ('RES-' . time()));
+    $guestName = $cleanLine($payload['guestName'] ?? 'Guest');
+    $contactValue = $cleanLine($payload['contactValue'] ?? '');
+    $checkIn = $cleanLine($payload['checkIn'] ?? '');
+    $checkOut = $cleanLine($payload['checkOut'] ?? '');
+    $guestsCount = $cleanLine($payload['guestsCount'] ?? '1');
+    $roomName = $cleanLine($payload['roomName'] ?? 'Room');
+    $totalPricing = $cleanLine($payload['totalPricing'] ?? '');
+    $message = trim((string)($payload['message'] ?? ''));
+
+    $subject = "New Room Booking: {$roomName} - {$guestName} ({$bookingId})";
+    $bodyLines = [
+        "New reservation received from Safari Wildlife Lodge & Camp website:",
+        "",
+        "Booking Reference: {$bookingId}",
+        "Guest Name: {$guestName}",
+        "Phone / Email: {$contactValue}",
+        "Room: {$roomName}",
+        "Check-in: {$checkIn}",
+        "Check-out: {$checkOut}",
+        "Number of Guests: {$guestsCount}",
+        "Estimated Total: {$totalPricing}",
+        "Message: " . ($message !== '' ? $message : 'None'),
+        "",
+        "Sent automatically from Safari Wildlife Lodge & Camp booking form."
+    ];
+    $body = implode("\r\n", $bodyLines);
+
+    $host = preg_replace('/[^a-zA-Z0-9.-]/', '', $_SERVER['HTTP_HOST'] ?? 'safariwildlifecamp.com.np');
+    if ($host === '' || $host === 'localhost') {
+        $host = 'safariwildlifecamp.com.np';
+    }
+    $headers = [
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        'From: Safari Wildlife Lodge & Camp <noreply@' . $host . '>',
+        'X-Mailer: PHP/' . phpversion()
+    ];
+    if (filter_var($contactValue, FILTER_VALIDATE_EMAIL)) {
+        $headers[] = 'Reply-To: ' . $contactValue;
+    }
+
+    $sent = @mail($to, $subject, $body, implode("\r\n", $headers));
+    if (!$sent) {
+        respond(200, ['ok' => true, 'mailSent' => false, 'to' => $to]);
+    }
+    respond(200, ['ok' => true, 'mailSent' => true, 'to' => $to]);
 }
 
 if ($method === 'POST') {

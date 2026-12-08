@@ -6,14 +6,13 @@
   "heroBgImage": "",
   "heroBgVideo": "",
   "updatesVideoUrl": "",
-  "brandLogoImage": "",
-  "ownerPhotoImage": "",
-  "ownerName": "Hotel Owner",
-  "diningPhotos": ["", "", ""],
-  "saurahaPhotos": [],
+  "brandLogoImage": "./logo.jpg",
+  "diningPhotos": ["", "", "", "", "", ""],
   "instagramUrl": "https://instagram.com",
   "facebookUrl": "https://facebook.com",
   "tiktokUrl": "https://tiktok.com",
   "whatsappPhone": "9779700863273",
-  "gmailEnquiryTarget": "safarilodgechitwan@gmail.com"
+  "gmailEnquiryTarget": "info@safariwildlifecamp.com.np",
+  "ownerName": "Bishnu Kumar Chhetri",
+  "managedBy": "Bishwash Chhetri"
 }

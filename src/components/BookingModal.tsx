@@ -28,31 +28,40 @@ export default function BookingModal({
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Sync state if selectedRoom prop changes
+  // Keep selected room synced whenever modal opens, selectedRoom changes, or room prices update
   React.useEffect(() => {
     if (selectedRoom) {
       setActiveRoom(selectedRoom);
-    } else if (rooms.length > 0 && !activeRoom) {
+    } else if (isOpen) {
+      setActiveRoom(rooms.length > 0 ? rooms[0] : null);
+    }
+  }, [isOpen, selectedRoom]);
+
+  React.useEffect(() => {
+    if (!isOpen || selectedRoom || rooms.length === 0) return;
+    if (!activeRoom || !rooms.some(r => r.id === activeRoom.id)) {
       setActiveRoom(rooms[0]);
     }
-  }, [selectedRoom, rooms]);
+  }, [isOpen, selectedRoom, rooms, activeRoom]);
 
-  const resolvedRoom = rooms.find(r => r.id === activeRoom?.id) || activeRoom || (rooms.length > 0 ? rooms[0] : null);
+  const resolvedRoom =
+    rooms.find(r => r.id === activeRoom?.id) ||
+    (selectedRoom ? rooms.find(r => r.id === selectedRoom.id) || selectedRoom : null) ||
+    (rooms.length > 0 ? rooms[0] : null);
 
   const calculateDays = () => {
     if (!checkIn || !checkOut) return 1;
     const start = new Date(checkIn);
     const end = new Date(checkOut);
-    const diffTime = Math.abs(end.getTime() - start.getTime());
+    if (end <= start) return 1;
+    const diffTime = end.getTime() - start.getTime();
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
     return diffDays > 0 ? diffDays : 1;
   };
 
-  const currentPrice = resolvedRoom ? resolvedRoom.priceNpr : 18500;
+  const currentPrice = resolvedRoom ? Number(resolvedRoom.priceNpr) || 0 : 0;
   const numDays = calculateDays();
-  const subtotal = currentPrice * numDays;
-  const serviceCharge = Math.round(subtotal * 0.1); // 10% standard service charge
-  const totalPricing = subtotal + serviceCharge;
+  const totalPricing = currentPrice * numDays;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,30 +84,47 @@ export default function BookingModal({
       checkOut,
       guestsCount,
       roomId: resolvedRoom?.id || 'unknown',
-      roomName: resolvedRoom?.name || 'Deluxe Room',
+      roomName: resolvedRoom?.name || 'Room',
       status: 'pending',
       pricingNpr: totalPricing,
       message: message.trim() || undefined
     };
 
-    // Save to local storage
     const existingBookings = JSON.parse(localStorage.getItem('safari_bookings') || '[]');
     existingBookings.push(newBooking);
     localStorage.setItem('safari_bookings', JSON.stringify(existingBookings));
+
+    // Send booking email to info@safariwildlifecamp.com.np via server endpoint
+    fetch('./api.php?action=send_booking', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bookingId: newBooking.id,
+        guestName,
+        contactValue,
+        checkIn,
+        checkOut,
+        guestsCount: guestsCount.toString(),
+        roomName: resolvedRoom?.name || 'Room',
+        totalPricing: totalPricing + ' NPR',
+        message: message.trim(),
+        to: 'info@safariwildlifecamp.com.np'
+      })
+    }).catch(() => {});
 
     // Submit natively via the hidden form in index.html for Bisup / cPanel form scraping scripts
     try {
       const nativeForm = document.getElementById('bisup-booking-form') as HTMLFormElement | null;
       if (nativeForm) {
-        // Set all standard input field values
         const inputs = {
+          recipientEmail: 'info@safariwildlifecamp.com.np',
           guestName,
           contactValue,
           checkIn,
           checkOut,
           guestsCount: guestsCount.toString(),
-          roomName: resolvedRoom?.name || 'Deluxe Room',
-          totalPricing: totalPricing + " NPR",
+          roomName: resolvedRoom?.name || 'Room',
+          totalPricing: totalPricing + ' NPR',
           message
         };
 
@@ -106,15 +132,11 @@ export default function BookingModal({
           const inputEl = nativeForm.querySelector(`input[name="${key}"]`) as HTMLInputElement | null;
           if (inputEl) {
             inputEl.value = val;
-            // Dispatch input and change events so third-party tracking scripts recognize the filled values
             inputEl.dispatchEvent(new Event('input', { bubbles: true }));
             inputEl.dispatchEvent(new Event('change', { bubbles: true }));
           }
         });
 
-        // Trigger a synthetic 'submit' event to simulate actual user clicking submit.
-        // This is necessary because calling form.submit() directly in JS bypasses standard 'submit' event listeners
-        // that form scraping processors like Bisup or standard cPanel page scraping analytics hook onto.
         const submitEvent = new Event('submit', { bubbles: true, cancelable: true });
         nativeForm.dispatchEvent(submitEvent);
 
@@ -123,10 +145,9 @@ export default function BookingModal({
         } else {
           nativeForm.submit();
         }
-        console.log("Booking successfully submitted natively and dispatched events for Bisup!");
       }
     } catch (err) {
-      console.warn("Native form submit failed, fallback to AJAX:", err);
+      console.warn('Native form submit failed, fallback to local record:', err);
     }
 
     onBookingSuccess(newBooking);
@@ -141,6 +162,7 @@ export default function BookingModal({
     setCheckOut('');
     setGuestsCount(2);
     setMessage('');
+    setErrorMsg('');
     setIsSubmitted(false);
     onClose();
   };
@@ -170,15 +192,16 @@ export default function BookingModal({
             {/* Close Button */}
             <button
               onClick={resetForm}
-              className="absolute top-4 right-4 text-teal-dark/70 hover:text-brass transition-colors p-1.5 rounded-full hover:bg-teal-dark/5"
+              className="absolute top-4 right-4 text-teal-dark/70 hover:text-brass transition-colors p-1.5 rounded-full hover:bg-teal-dark/5 cursor-pointer"
               id="close-booking-modal"
+              aria-label="Close booking modal"
             >
               <X className="w-5 h-5" />
             </button>
 
             {!isSubmitted ? (
-              <form 
-                onSubmit={handleSubmit} 
+              <form
+                onSubmit={handleSubmit}
                 className="space-y-4"
                 name="booking-form"
                 data-bisup-form="true"
@@ -187,10 +210,10 @@ export default function BookingModal({
                 <div className="space-y-1 pr-6">
                   <div className="flex items-center gap-1.5 text-brass">
                     <Sparkles className="w-4 h-4" />
-                    <span className="text-[10px] uppercase tracking-widest font-mono font-bold">Secure Reservation</span>
+                    <span className="text-[10px] uppercase tracking-widest font-mono font-bold">Room Reservation</span>
                   </div>
                   <h3 className="font-serif text-2xl text-teal-dark font-bold">
-                    Book Your Sanctuary
+                    Book Your Stay
                   </h3>
                 </div>
 
@@ -203,10 +226,10 @@ export default function BookingModal({
                 {/* Room Selection */}
                 <div className="space-y-1">
                   <label className="text-[10px] uppercase tracking-wider text-teal-dark/65 font-bold font-mono">
-                    Select Suite
+                    Select Room
                   </label>
                   <select
-                    value={resolvedRoom?.id}
+                    value={resolvedRoom?.id || ''}
                     onChange={(e) => {
                       const next = rooms.find(r => r.id === e.target.value);
                       if (next) setActiveRoom(next);
@@ -219,6 +242,26 @@ export default function BookingModal({
                       </option>
                     ))}
                   </select>
+                </div>
+
+                {/* Live Pricing Box matching Room Card */}
+                <div className="bg-warm-cream border border-brass/30 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3">
+                  <div>
+                    <span className="block text-[9px] font-mono uppercase tracking-wider text-teal-dark/60 font-bold">
+                      Room Price
+                    </span>
+                    <span className="font-serif text-sm font-bold text-teal-dark">
+                      Rs {currentPrice.toLocaleString('en-NP')} <span className="text-[10px] font-mono font-normal text-teal-dark/65">/ Night</span>
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="block text-[9px] font-mono uppercase tracking-wider text-teal-dark/60 font-bold">
+                      Total ({numDays} {numDays === 1 ? 'Night' : 'Nights'})
+                    </span>
+                    <span className="font-serif text-base font-bold text-brass-dark">
+                      Rs {totalPricing.toLocaleString('en-NP')}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Full Name */}
@@ -255,7 +298,7 @@ export default function BookingModal({
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <label className="text-[10px] uppercase tracking-wider text-teal-dark/65 font-bold font-mono flex items-center gap-1">
-                      <Calendar className="w-3.5 h-3.5 text-brass" /> Arrival
+                      <Calendar className="w-3.5 h-3.5 text-brass" /> Check-in
                     </label>
                     <input
                       type="date"
@@ -267,7 +310,7 @@ export default function BookingModal({
                   </div>
                   <div className="space-y-1">
                     <label className="text-[10px] uppercase tracking-wider text-teal-dark/65 font-bold font-mono flex items-center gap-1">
-                      <Calendar className="w-3.5 h-3.5 text-brass" /> Departure
+                      <Calendar className="w-3.5 h-3.5 text-brass" /> Check-out
                     </label>
                     <input
                       type="date"
@@ -295,25 +338,18 @@ export default function BookingModal({
                   />
                 </div>
 
-                {/* Thoughts/Message/Special Requests Description Box */}
+                {/* Special Requests */}
                 <div className="space-y-1">
                   <label className="text-[10px] uppercase tracking-wider text-teal-dark/65 font-bold font-mono block">
-                    Your Thoughts / Message
+                    Message (Optional)
                   </label>
                   <textarea
                     rows={3}
-                    placeholder="Tell us about special requests, bedding preferences, or queries..."
+                    placeholder="Any special requests or notes..."
                     value={message}
                     onChange={(e) => setMessage(e.target.value)}
                     className="w-full bg-warm-cream border border-brass/35 text-teal-dark rounded-xl px-3 py-2 text-xs focus:outline-none focus:ring-1 focus:ring-brass placeholder:text-teal-dark/35 resize-none"
                   />
-                </div>
-
-                {/* Direct payment note */}
-                <div className="bg-brass/10 border border-brass/25 rounded-xl p-3 text-[11px] text-teal-dark/75 leading-relaxed space-y-1">
-                  <p className="text-[9.5px] text-teal-dark/65 leading-normal">
-                    🔒 No online deposit required today. You pay at checkout via Card, Cash, or QR.
-                  </p>
                 </div>
 
                 <div className="pt-1">
@@ -322,7 +358,7 @@ export default function BookingModal({
                     className="w-full py-2.5 bg-teal-dark hover:bg-teal-light text-warm-white font-serif font-bold text-sm uppercase tracking-widest rounded-xl transition-all shadow-md active:scale-[0.98] cursor-pointer text-brass-light"
                     id="confirm-booking-btn"
                   >
-                    Request Reservation
+                    Reserve Room
                   </button>
                 </div>
               </form>
@@ -330,44 +366,20 @@ export default function BookingModal({
               <motion.div
                 initial={{ opacity: 0, scale: 0.9 }}
                 animate={{ opacity: 1, scale: 1 }}
-                className="flex flex-col items-center justify-center py-6 text-center space-y-4"
+                className="flex flex-col items-center justify-center py-8 text-center space-y-5"
               >
-                <div className="w-12 h-12 bg-brass/20 rounded-full flex items-center justify-center text-brass">
-                  <CheckCircle2 className="w-7 h-7" />
+                <div className="w-16 h-16 bg-emerald-100 rounded-full flex items-center justify-center text-emerald-600">
+                  <CheckCircle2 className="w-10 h-10" />
                 </div>
-                <h4 className="font-serif text-2xl text-teal-dark font-bold">Sanctuary Reserved!</h4>
-                <p className="text-xs text-teal-dark/80 max-w-xs leading-relaxed">
-                  Thank you, <strong>{guestName}</strong>. Your luxury suite <span className="text-brass font-bold">{resolvedRoom?.name}</span> is provisionally reserved under direct booking.
-                </p>
-
-                <div className="bg-warm-cream border border-brass/25 rounded-xl p-3.5 w-full text-left space-y-1.5 text-xs max-w-sm">
-                  <p className="text-[10px] text-brass font-mono uppercase tracking-wider font-bold border-b border-brass/15 pb-1 flex justify-between">
-                    <span>Voucher Details</span>
-                    <span>STATUS: PENDING</span>
-                  </p>
-                  <p className="flex justify-between text-teal-dark">
-                    <span>Arrival:</span>
-                    <strong className="font-mono">{checkIn}</strong>
-                  </p>
-                  <p className="flex justify-between text-teal-dark">
-                    <span>Departure:</span>
-                    <strong className="font-mono">{checkOut}</strong>
-                  </p>
-                  <p className="flex justify-between text-teal-dark">
-                    <span>Total Due:</span>
-                    <strong className="text-brass">{totalPricing.toLocaleString('en-NP')} NPR</strong>
-                  </p>
-                </div>
-
-                <p className="text-[10px] text-teal-dark/60 leading-relaxed max-w-xs">
-                  We've recorded your contacts. A resort coordinator will contact you shortly with travel guidelines.
-                </p>
-
+                <h4 className="font-serif text-2xl text-teal-dark font-bold">
+                  Booking Reserved
+                </h4>
                 <button
+                  type="button"
                   onClick={resetForm}
-                  className="w-full py-2 bg-teal-dark text-warm-white font-serif text-xs rounded-xl hover:bg-teal-light transition-colors cursor-pointer"
+                  className="w-full py-2.5 bg-teal-dark text-warm-white font-serif text-sm font-bold uppercase tracking-widest rounded-xl hover:bg-teal-light transition-colors cursor-pointer"
                 >
-                  Return to Lodge Home
+                  Close
                 </button>
               </motion.div>
             )}

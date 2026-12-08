@@ -136,56 +136,6 @@ const clearHeroVideoFromIDB = async (): Promise<void> => {
   });
 };
 
-const SAURAHA_PHOTOS_KEY = 'sauraha_photos';
-
-const saveSaurahaPhotosToIDB = async (photos: string[]): Promise<void> => {
-  const db = await openMediaDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(HERO_VIDEO_STORE, 'readwrite');
-    tx.objectStore(HERO_VIDEO_STORE).put(photos, SAURAHA_PHOTOS_KEY);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error);
-    };
-  });
-};
-
-const loadSaurahaPhotosFromIDB = async (): Promise<string[] | null> => {
-  const db = await openMediaDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(HERO_VIDEO_STORE, 'readonly');
-    const req = tx.objectStore(HERO_VIDEO_STORE).get(SAURAHA_PHOTOS_KEY);
-    req.onsuccess = () => {
-      db.close();
-      resolve(Array.isArray(req.result) ? req.result : null);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error);
-    };
-  });
-};
-
-const clearSaurahaPhotosFromIDB = async (): Promise<void> => {
-  const db = await openMediaDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(HERO_VIDEO_STORE, 'readwrite');
-    tx.objectStore(HERO_VIDEO_STORE).delete(SAURAHA_PHOTOS_KEY);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error);
-    };
-  });
-};
-
 const UPDATES_VIDEO_KEY = 'updates_video_file';
 
 const saveUpdatesVideoToIDB = async (blob: Blob): Promise<void> => {
@@ -242,21 +192,86 @@ interface UploadResult {
   offline?: boolean;
 }
 
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const CHUNK_UPLOAD_BYTES = 900 * 1024;
+
+const createUploadSessionId = (): string => {
+  const bytes = new Uint8Array(12);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+};
+
+const uploadFileInChunks = async (file: File, chunkSize = CHUNK_UPLOAD_BYTES): Promise<UploadResult> => {
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+  const uploadId = createUploadSessionId();
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const chunkBlob = file.slice(start, end);
+
+    const formData = new FormData();
+    formData.append('uploadId', uploadId);
+    formData.append('chunkIndex', String(chunkIndex));
+    formData.append('totalChunks', String(totalChunks));
+    formData.append('fileName', file.name);
+    formData.append('chunk', chunkBlob, file.name);
+
+    const res = await fetch('./api.php?action=upload_chunk', {
+      method: 'POST',
+      body: formData
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      if (res.status === 413) {
+        return { url: null, serverError: 'Server rejected upload chunk (HTTP 413 payload limit)' };
+      }
+      return { url: null, offline: true };
+    }
+    const data = await res.json();
+    if (!res.ok || !data || !data.ok) {
+      return { url: null, serverError: data?.error || `Server chunk upload failed (HTTP ${res.status})` };
+    }
+    if (chunkIndex === totalChunks - 1 && typeof data.url === 'string' && data.url.trim() !== '') {
+      return { url: data.url.trim() };
+    }
+  }
+
+  return { url: null, serverError: 'Upload completed without returning a file URL' };
+};
+
 const uploadFileToServer = async (file: File): Promise<UploadResult> => {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    return { url: null, serverError: 'File exceeds maximum 100 MB upload limit' };
+  }
+
   try {
+    if (file.size > CHUNK_UPLOAD_BYTES) {
+      return await uploadFileInChunks(file, CHUNK_UPLOAD_BYTES);
+    }
+
     const formData = new FormData();
     formData.append('file', file);
     const res = await fetch('./api.php?action=upload', {
       method: 'POST',
       body: formData
     });
+    if (res.status === 413 && file.size > 256 * 1024) {
+      return await uploadFileInChunks(file, 256 * 1024);
+    }
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
+      if (res.status === 413) {
+        return { url: null, serverError: 'File exceeds server upload size limit (HTTP 413)' };
+      }
       return { url: null, offline: true };
     }
     const data = await res.json();
     if (res.ok && data && data.ok && typeof data.url === 'string' && data.url.trim() !== '') {
       return { url: data.url.trim() };
+    }
+    if (res.status === 413 && file.size > 256 * 1024) {
+      return await uploadFileInChunks(file, 256 * 1024);
     }
     return { url: null, serverError: data?.error || `Server upload failed (HTTP ${res.status})` };
   } catch {
@@ -273,13 +288,13 @@ const safeSetLocalStorage = (key: string, value: string) => {
 };
 
 export default function App() {
-  // Admin Token & Control Panel state (hidden by default unless unlocked with ?safari=73)
+  // Admin Token & Control Panel state (hidden by default unless unlocked with ?safari=B)
   const [isAdmin, setIsAdmin] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('safari') === '73') {
+    if (params.get('safari') === 'B') {
       return true;
     }
-    return sessionStorage.getItem('safari_cpanel_access') === '73';
+    return sessionStorage.getItem('safari_cpanel_access') === 'B';
   });
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
 
@@ -664,7 +679,8 @@ export default function App() {
       const isStale = saved.includes('localhost:') || 
                       saved.includes('127.0.0.1:') || 
                       saved.includes('0.0.0.0:') ||
-                      saved.includes('/src/assets/images/');
+                      saved.includes('/src/assets/images/') ||
+                      saved.includes('IMG-20260606-WA0015-');
       if (!isStale) {
         return saved;
       }
@@ -672,30 +688,16 @@ export default function App() {
     return SAFARI_LODGE_LOGO;
   });
 
-  const DEFAULT_OWNER_PHOTO = '';
+  const DEFAULT_DINING_PHOTOS = ['', '', '', '', '', ''];
 
-  const [ownerPhotoImage, setOwnerPhotoImage] = useState<string>(() => {
-    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
-      return '';
+  const normalizeDiningPhotos = (raw: unknown): string[] => {
+    const base = ['', '', '', '', '', ''];
+    if (!Array.isArray(raw)) return base;
+    for (let i = 0; i < 6; i++) {
+      base[i] = typeof raw[i] === 'string' ? raw[i] : '';
     }
-    const saved = localStorage.getItem('safari_dynamic_owner_photo');
-    if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && saved !== '[object Object]') {
-      return saved;
-    }
-    return DEFAULT_OWNER_PHOTO;
-  });
-
-  const DEFAULT_OWNER_NAME = 'Hotel Owner';
-
-  const [ownerName, setOwnerName] = useState<string>(() => {
-    const saved = localStorage.getItem('safari_dynamic_owner_name');
-    if (saved && saved.trim() !== '') {
-      return saved;
-    }
-    return DEFAULT_OWNER_NAME;
-  });
-
-  const DEFAULT_DINING_PHOTOS = ['', '', ''];
+    return base;
+  };
 
   const [diningPhotos, setDiningPhotos] = useState<string[]>(() => {
     if (!localStorage.getItem('safari_clear_all_photos_v1')) {
@@ -705,8 +707,8 @@ export default function App() {
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length === 3 && parsed.every((p: unknown) => typeof p === 'string')) {
-          return parsed;
+        if (Array.isArray(parsed)) {
+          return normalizeDiningPhotos(parsed);
         }
       } catch (e) {
         console.error(e);
@@ -715,65 +717,6 @@ export default function App() {
     return DEFAULT_DINING_PHOTOS;
   });
   const [diningPhotoIndex, setDiningPhotoIndex] = useState(0);
-
-  const DEFAULT_SAURAHA_PHOTOS: string[] = [];
-
-  const [saurahaPhotos, setSaurahaPhotos] = useState<string[]>(() => {
-    if (!localStorage.getItem('safari_clear_all_photos_v1')) {
-      return DEFAULT_SAURAHA_PHOTOS;
-    }
-    const saved = localStorage.getItem('safari_dynamic_sauraha_photos');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.every((p: unknown) => typeof p === 'string' && p.trim() !== '')) {
-          return parsed;
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    }
-    return DEFAULT_SAURAHA_PHOTOS;
-  });
-  const [saurahaPhotoIndex, setSaurahaPhotoIndex] = useState(0);
-  const [saurahaSlideDirection, setSaurahaSlideDirection] = useState<'left' | 'right'>('right');
-  const [saurahaPhotoUrlInput, setSaurahaPhotoUrlInput] = useState('');
-
-  useEffect(() => {
-    let active = true;
-    if (
-      localStorage.getItem('safari_clear_all_photos_v1') &&
-      typeof window !== 'undefined' &&
-      'indexedDB' in window
-    ) {
-      loadSaurahaPhotosFromIDB()
-        .then((stored) => {
-          if (!active || !stored || serverConfigLoadedRef.current) return;
-          setSaurahaPhotos(stored);
-          setSaurahaPhotoIndex((prev) => (stored.length === 0 ? 0 : Math.min(prev, stored.length - 1)));
-        })
-        .catch((err) => console.error('Failed to load Sauraha photos from IndexedDB', err));
-    }
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const persistSaurahaPhotos = async (nextPhotos: string[]) => {
-    setSaurahaPhotos(nextPhotos);
-    setSaurahaPhotoIndex((prev) => (nextPhotos.length === 0 ? 0 : Math.min(prev, nextPhotos.length - 1)));
-    markConfigDirty();
-    try {
-      localStorage.setItem('safari_dynamic_sauraha_photos', JSON.stringify(nextPhotos));
-    } catch {
-      // Large multi-photo sets are safely stored in IndexedDB below
-    }
-    try {
-      await saveSaurahaPhotosToIDB(nextPhotos);
-    } catch (err) {
-      console.error('Failed to persist Sauraha photos in IndexedDB', err);
-    }
-  };
 
   const [instagramUrl, setInstagramUrl] = useState<string>(() => {
     return localStorage.getItem('safari_social_instagram') || 'https://instagram.com';
@@ -789,7 +732,11 @@ export default function App() {
   });
 
   const [gmailEnquiryTarget, setGmailEnquiryTarget] = useState<string>(() => {
-    return localStorage.getItem('safari_enquiry_gmail') || 'safarilodgechitwan@gmail.com';
+    const saved = localStorage.getItem('safari_enquiry_gmail');
+    if (!saved || saved === 'safarilodgechitwan@gmail.com') {
+      return 'info@safariwildlifecamp.com.np';
+    }
+    return saved;
   });
 
   // Run one-time client migrations on mount (never overwrite config already loaded from server)
@@ -821,20 +768,13 @@ export default function App() {
         localStorage.removeItem('safari_dynamic_sauraha_photos');
         localStorage.removeItem('safari_dynamic_gallery');
         setHeroBgImage('');
-        setOwnerPhotoImage('');
-        setDiningPhotos(['', '', '']);
-        setSaurahaPhotos([]);
+        setDiningPhotos(DEFAULT_DINING_PHOTOS);
         setGalleryItems([]);
         setRooms(prev => {
           const stripped = prev.map(r => ({ ...r, imageUrl: '', secondaryImageUrl: '' }));
           localStorage.setItem('safari_dynamic_rooms', JSON.stringify(stripped));
           return stripped;
         });
-        if (typeof window !== 'undefined' && 'indexedDB' in window) {
-          clearSaurahaPhotosFromIDB().catch((err) =>
-            console.error('Failed to clear cached Sauraha photos from IndexedDB', err)
-          );
-        }
       }
       localStorage.setItem('safari_clear_all_photos_v1', 'true');
     }
@@ -959,29 +899,10 @@ export default function App() {
             localStorage.removeItem('safari_dynamic_logo');
           }
         }
-        if (typeof cfg.ownerPhotoImage === 'string') {
-          setOwnerPhotoImage(cfg.ownerPhotoImage);
-          if (cfg.ownerPhotoImage) {
-            safeSetLocalStorage('safari_dynamic_owner_photo', cfg.ownerPhotoImage);
-          } else {
-            localStorage.removeItem('safari_dynamic_owner_photo');
-          }
-        }
-        if (typeof cfg.ownerName === 'string' && cfg.ownerName.trim() !== '') {
-          setOwnerName(cfg.ownerName);
-          localStorage.setItem('safari_dynamic_owner_name', cfg.ownerName);
-        }
-        if (Array.isArray(cfg.diningPhotos) && cfg.diningPhotos.length === 3) {
-          const nextDining = cfg.diningPhotos.map((p) => (typeof p === 'string' ? p : ''));
+        if (Array.isArray(cfg.diningPhotos)) {
+          const nextDining = normalizeDiningPhotos(cfg.diningPhotos);
           setDiningPhotos(nextDining);
           safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(nextDining));
-        }
-        if (Array.isArray(cfg.saurahaPhotos)) {
-          const nextSauraha = cfg.saurahaPhotos.filter((p): p is string => typeof p === 'string' && p.trim() !== '');
-          setSaurahaPhotos(nextSauraha);
-          setSaurahaPhotoIndex((prev) => (nextSauraha.length === 0 ? 0 : Math.min(prev, nextSauraha.length - 1)));
-          safeSetLocalStorage('safari_dynamic_sauraha_photos', JSON.stringify(nextSauraha));
-          saveSaurahaPhotosToIDB(nextSauraha).catch(() => {});
         }
         if (typeof cfg.instagramUrl === 'string' && cfg.instagramUrl.trim() !== '') {
           setInstagramUrl(cfg.instagramUrl);
@@ -1000,8 +921,11 @@ export default function App() {
           localStorage.setItem('safari_social_whatsapp', cfg.whatsappPhone);
         }
         if (typeof cfg.gmailEnquiryTarget === 'string' && cfg.gmailEnquiryTarget.trim() !== '') {
-          setGmailEnquiryTarget(cfg.gmailEnquiryTarget);
-          localStorage.setItem('safari_enquiry_gmail', cfg.gmailEnquiryTarget);
+          const resolvedEmail = cfg.gmailEnquiryTarget.trim() === 'safarilodgechitwan@gmail.com'
+            ? 'info@safariwildlifecamp.com.np'
+            : cfg.gmailEnquiryTarget.trim();
+          setGmailEnquiryTarget(resolvedEmail);
+          localStorage.setItem('safari_enquiry_gmail', resolvedEmail);
         }
 
         setSyncStatus('synced');
@@ -1029,11 +953,8 @@ export default function App() {
       heroBgImage: sanitizeMediaField(heroBgImage),
       heroBgVideo: sanitizeMediaField(heroBgVideo),
       updatesVideoUrl: sanitizeMediaField(updatesVideoUrl),
-      brandLogoImage: brandLogoImage === SAFARI_LODGE_LOGO ? '' : sanitizeMediaField(brandLogoImage),
-      ownerPhotoImage: sanitizeMediaField(ownerPhotoImage),
-      ownerName,
+      brandLogoImage: brandLogoImage ? sanitizeMediaField(brandLogoImage) : SAFARI_LODGE_LOGO,
       diningPhotos: diningPhotos.map(sanitizeMediaField),
-      saurahaPhotos: saurahaPhotos.map(sanitizeMediaField),
       instagramUrl,
       facebookUrl,
       tiktokUrl,
@@ -1067,11 +988,11 @@ export default function App() {
     }
   };
 
-  // Check URL password (?safari=73) to show the cPanel button
+  // Check URL password (?safari=B) to show the cPanel button
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.get('safari') === '73') {
-      sessionStorage.setItem('safari_cpanel_access', '73');
+    if (urlParams.get('safari') === 'B') {
+      sessionStorage.setItem('safari_cpanel_access', 'B');
       setIsAdmin(true);
       const newUrl = window.location.pathname + window.location.hash;
       window.history.replaceState(null, '', newUrl);
@@ -1081,8 +1002,44 @@ export default function App() {
   // Booking Modal States
   const [isBookingOpen, setIsBookingOpen] = useState(false);
   const [selectedRoomForBooking, setSelectedRoomForBooking] = useState<Room | null>(null);
-  const [activeBookings, setActiveBookings] = useState<BookingSubmission[]>([]);
   const [showBookingSuccess, setShowBookingSuccess] = useState(false);
+
+  // Keep Google-crawlable logo metadata synchronized with brandLogoImage while preserving square multi-size PNG favicons by default
+  useEffect(() => {
+    const candidate = (brandLogoImage || SAFARI_LODGE_LOGO).trim();
+    if (!candidate || candidate.startsWith('data:') || candidate.startsWith('blob:')) return;
+    try {
+      const isDefaultLogo = candidate === SAFARI_LODGE_LOGO || candidate === './logo.jpg' || candidate === '/logo.jpg';
+      const resolvedUrl = isDefaultLogo
+        ? new URL('/logo-512x512.png', window.location.origin).href
+        : new URL(candidate, window.location.href).href;
+
+      const favicon = document.getElementById('favicon-link');
+      const appleIcon = document.getElementById('apple-icon-link');
+      const ogImg = document.getElementById('og-image-meta');
+      const twImg = document.getElementById('twitter-image-meta');
+      if (!isDefaultLogo) {
+        if (favicon) favicon.setAttribute('href', resolvedUrl);
+        if (appleIcon) appleIcon.setAttribute('href', resolvedUrl);
+      } else {
+        if (favicon) favicon.setAttribute('href', '/favicon-48x48.png');
+        if (appleIcon) appleIcon.setAttribute('href', '/apple-touch-icon.png');
+      }
+      if (ogImg) ogImg.setAttribute('content', resolvedUrl);
+      if (twImg) twImg.setAttribute('content', resolvedUrl);
+      const ldEl = document.getElementById('lodging-jsonld');
+      if (ldEl) {
+        const ld = JSON.parse(ldEl.textContent || '{}');
+        ld.logo = isDefaultLogo
+          ? { '@type': 'ImageObject', url: resolvedUrl, width: 512, height: 512 }
+          : resolvedUrl;
+        ld.image = resolvedUrl;
+        ldEl.textContent = JSON.stringify(ld);
+      }
+    } catch {
+      // Ignore invalid relative URL formats
+    }
+  }, [brandLogoImage]);
 
   // Scroll & Mobile Menu toggles
   const [isScrolled, setIsScrolled] = useState(false);
@@ -1127,7 +1084,7 @@ export default function App() {
   const [contactSuccess, setContactSuccess] = useState(false);
 
   // Admin states & forms
-  const [adminTab, setAdminTab] = useState<'rooms' | 'gallery' | 'amenities' | 'hero' | 'reviews' | 'leads'>('rooms');
+  const [adminTab, setAdminTab] = useState<'home' | 'rooms' | 'tour' | 'dining' | 'amenities' | 'gallery' | 'reviews' | 'contact'>('home');
   const [adminStatusMsg, setAdminStatusMsg] = useState<string | null>(null);
   const [compressingImage, setCompressingImage] = useState(false);
 
@@ -1181,35 +1138,6 @@ export default function App() {
     date: ''
   });
 
-  // Guest inquiries/leads list inside admin panel
-  const [enquiries, setEnquiries] = useState<any[]>([]);
-
-  useEffect(() => {
-    if (isAdmin) {
-      const savedEnq = localStorage.getItem('safari_enquiries');
-      if (savedEnq) {
-        try {
-          setEnquiries(JSON.parse(savedEnq));
-        } catch (e) {
-          console.error(e);
-        }
-      }
-    }
-  }, [isAdmin, isAdminPanelOpen]);
-
-  const refreshEnquiries = () => {
-    const savedEnq = localStorage.getItem('safari_enquiries');
-    if (savedEnq) {
-      try {
-        setEnquiries(JSON.parse(savedEnq));
-      } catch (e) {
-        console.error(e);
-      }
-    } else {
-      setEnquiries([]);
-    }
-  };
-
   const triggerAdminStatus = (msg: string) => {
     setAdminStatusMsg(msg);
     setTimeout(() => {
@@ -1250,74 +1178,6 @@ export default function App() {
     } finally {
       setCompressingImage(false);
     }
-  };
-
-  const handleSaurahaMultiUpload = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
-    if (files.length === 0) {
-      triggerAdminStatus('⚠️ Please select valid image files (JPG, PNG, WebP).');
-      return;
-    }
-    setCompressingImage(true);
-    try {
-      const processed: string[] = [];
-      let serverErrMsg = '';
-      for (const file of files) {
-        const res = await uploadFileToServer(file);
-        if (res.url) {
-          processed.push(res.url);
-        } else if (res.serverError) {
-          serverErrMsg = res.serverError;
-        } else {
-          processed.push(await readOriginalFileAsDataUrl(file));
-        }
-      }
-      if (processed.length > 0) {
-        const next = [...saurahaPhotos, ...processed];
-        await persistSaurahaPhotos(next);
-        triggerAdminStatus(
-          serverErrMsg
-            ? `⚡ Added ${processed.length} photo(s). Some failed: ${serverErrMsg}`
-            : `⚡ Added ${processed.length} original photo${processed.length > 1 ? 's' : ''} to Highlights (Discover Sauraha)!`
-        );
-      } else if (serverErrMsg) {
-        triggerAdminStatus(`⚠️ Server upload error: ${serverErrMsg}`);
-      }
-    } catch (err) {
-      console.error(err);
-      triggerAdminStatus('⚠️ Some selected images could not be processed.');
-    } finally {
-      setCompressingImage(false);
-    }
-  };
-
-  const handleAddSaurahaPhotoUrl = async () => {
-    const trimmed = saurahaPhotoUrlInput.trim();
-    if (!trimmed) return;
-    const next = [...saurahaPhotos, trimmed];
-    await persistSaurahaPhotos(next);
-    setSaurahaPhotoUrlInput('');
-    triggerAdminStatus('✅ Photo URL added to Discover Sauraha!');
-  };
-
-  const handleDeleteSaurahaPhoto = async (indexToRemove: number) => {
-    const next = saurahaPhotos.filter((_, idx) => idx !== indexToRemove);
-    await persistSaurahaPhotos(next);
-    triggerAdminStatus('🗑️ Photo removed from Discover Sauraha!');
-  };
-
-  const handleResetSaurahaPhotos = async () => {
-    setSaurahaPhotos(DEFAULT_SAURAHA_PHOTOS);
-    setSaurahaPhotoIndex(0);
-    localStorage.removeItem('safari_dynamic_sauraha_photos');
-    try {
-      await clearSaurahaPhotosFromIDB();
-    } catch (err) {
-      console.error(err);
-    }
-    markConfigDirty();
-    triggerAdminStatus('🔄 Discover Sauraha photos restored to defaults!');
   };
 
   // Admin Suite Handlers
@@ -1628,32 +1488,6 @@ export default function App() {
     triggerAdminStatus('🗑️ Guest Review removed!');
   };
 
-  // Lead Control Handlers
-  const deleteEnquiry = (id: string) => {
-    const saved = localStorage.getItem('safari_enquiries');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        const filtered = parsed.filter((enq: any) => enq.id !== id);
-        localStorage.setItem('safari_enquiries', JSON.stringify(filtered));
-        setEnquiries(filtered);
-        triggerAdminStatus('🗑️ Enquiry lead deleted!');
-      } catch (e) {
-        console.error(e);
-      }
-    }
-  };
-
-  const clearAllLeads = () => {
-    if (window.confirm('Delete all device bookings & contact form enquiries?')) {
-      localStorage.removeItem('safari_bookings');
-      localStorage.removeItem('safari_enquiries');
-      setActiveBookings([]);
-      setEnquiries([]);
-      triggerAdminStatus('🗑️ All simulation Leads successfully cleared!');
-    }
-  };
-
   const resetToFactoryDefaults = () => {
     if (window.confirm('Wipe all customized suites, photos, videos, links, amenities, and reviews? This restores the factory default state.')) {
       localStorage.removeItem('safari_dynamic_rooms');
@@ -1690,16 +1524,12 @@ export default function App() {
       setHeroBgVideo('');
       setUpdatesVideoUrl('');
       setBrandLogoImage(SAFARI_LODGE_LOGO);
-      setOwnerPhotoImage('');
-      setOwnerName(DEFAULT_OWNER_NAME);
       setDiningPhotos(DEFAULT_DINING_PHOTOS);
-      setSaurahaPhotos(DEFAULT_SAURAHA_PHOTOS);
       setInstagramUrl('https://instagram.com');
       setFacebookUrl('https://facebook.com');
       setTiktokUrl('https://tiktok.com');
       setWhatsappPhone('9779700863273');
-      setGmailEnquiryTarget('safarilodgechitwan@gmail.com');
-      clearSaurahaPhotosFromIDB().catch(err => console.error(err));
+      setGmailEnquiryTarget('info@safariwildlifecamp.com.np');
       clearHeroVideoFromIDB().catch(err => console.error(err));
       clearUpdatesVideoFromIDB().catch(err => console.error(err));
       markConfigDirty();
@@ -1718,20 +1548,7 @@ export default function App() {
     setIsAdminPanelOpen(false);
   };
 
-  // Load existing Bookings on load
-  useEffect(() => {
-    const saved = localStorage.getItem('safari_bookings');
-    if (saved) {
-      try {
-        setActiveBookings(JSON.parse(saved));
-      } catch (e) {
-        console.error("Error reading saved reservations", e);
-      }
-    }
-  }, []);
-
-  const handleBookingSuccess = (newBooking: BookingSubmission) => {
-    setActiveBookings((prev) => [newBooking, ...prev]);
+  const handleBookingSuccess = (_newBooking: BookingSubmission) => {
     setShowBookingSuccess(true);
     setTimeout(() => {
       setShowBookingSuccess(false);
@@ -1784,12 +1601,6 @@ export default function App() {
     }, 10000);
   };
 
-  const deleteBooking = (id: string) => {
-    const updated = activeBookings.filter(b => b.id !== id);
-    setActiveBookings(updated);
-    localStorage.setItem('safari_bookings', JSON.stringify(updated));
-  };
-
   // Gallery items reference
   const filteredGallery = galleryItems;
 
@@ -1803,18 +1614,6 @@ export default function App() {
     if (filteredGallery.length <= 1) return;
     setSlideDirection('right');
     setGalleryIndex((prev) => (prev === filteredGallery.length - 1 ? 0 : prev + 1));
-  };
-
-  const handlePrevSaurahaPhoto = () => {
-    if (saurahaPhotos.length <= 1) return;
-    setSaurahaSlideDirection('left');
-    setSaurahaPhotoIndex((prev) => (prev === 0 ? saurahaPhotos.length - 1 : prev - 1));
-  };
-
-  const handleNextSaurahaPhoto = () => {
-    if (saurahaPhotos.length <= 1) return;
-    setSaurahaSlideDirection('right');
-    setSaurahaPhotoIndex((prev) => (prev === saurahaPhotos.length - 1 ? 0 : prev + 1));
   };
 
   const handlePrevReview = () => {
@@ -1846,7 +1645,7 @@ export default function App() {
             className="fixed top-6 left-1/2 z-50 bg-emerald-950 border border-emerald-800/80 text-emerald-100 py-3 px-6 rounded-full shadow-2xl flex items-center gap-2.5 text-xs font-mono whitespace-nowrap font-medium"
           >
             <span className="text-emerald-400 font-extrabold text-sm">✓</span>
-            <span><strong>Booking Confirmed!</strong> Your reservation has been successfully recorded.</span>
+            <span><strong>Booking Reserved</strong></span>
           </motion.div>
         )}
       </AnimatePresence>
@@ -2123,112 +1922,6 @@ export default function App() {
               <p className="text-sm sm:text-base text-teal-dark/85 leading-relaxed sm:leading-loose">
                 Sauraha offers activities for visitors of all ages and interests. Guests can enjoy jeep safaris, canoe rides, guided jungle walks, birdwatching and wildlife photography. Families can explore nature together, while adventure lovers can discover the beauty of the jungle. Visitors can also learn about wildlife conservation at places such as the Gharial Breeding Centre. After a day of exploration, riverside restaurants, local cafés and peaceful surroundings offer the perfect place to relax. Whether you are travelling with family, friends or on your own, Sauraha offers a wonderful mix of adventure, culture and relaxation.
               </p>
-            </div>
-          </div>
-
-          {/* Discover Sauraha Sliding Photo Box (Unlimited Photos like Gallery) */}
-          <div className="pt-2">
-            <div className="relative max-w-5xl mx-auto px-2 sm:px-6 md:px-12 group">
-              {(() => {
-                const safeIdx = saurahaPhotos.length > 0 ? Math.min(saurahaPhotoIndex, saurahaPhotos.length - 1) : 0;
-                const currentPhoto = saurahaPhotos[safeIdx];
-                return (
-                  <>
-                    <div className={`relative h-[320px] sm:h-[440px] md:h-[520px] w-full rounded-2xl overflow-hidden border border-brass/30 ${saurahaPhotos.length > 0 ? 'shadow-md' : ''}`}>
-                      {saurahaPhotos.length > 0 && currentPhoto && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setZoomedPhoto({
-                              src: currentPhoto,
-                              alt: `Discover Sauraha & Chitwan (${safeIdx + 1})`
-                            })
-                          }
-                          aria-label="View full Sauraha photo"
-                          title="View full photo"
-                          className="absolute top-3 right-3 z-20 w-9 h-9 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                      )}
-                      {saurahaPhotos.length > 0 ? (
-                        <AnimatePresence initial={false} custom={saurahaSlideDirection} mode="wait">
-                          <motion.div
-                            key={`${safeIdx}-${currentPhoto?.slice(0, 48)}`}
-                            custom={saurahaSlideDirection}
-                            variants={slideVariants}
-                            initial="enter"
-                            animate="center"
-                            exit="exit"
-                            drag="x"
-                            dragConstraints={{ left: 0, right: 0 }}
-                            dragElastic={0.6}
-                            onDragEnd={(_, { offset }) => {
-                              const swipe = offset.x;
-                              if (swipe < -60) {
-                                handleNextSaurahaPhoto();
-                              } else if (swipe > 60) {
-                                handlePrevSaurahaPhoto();
-                              }
-                            }}
-                            className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing select-none"
-                          >
-                            <img
-                              src={currentPhoto}
-                              alt={`Discover Sauraha & Chitwan ${safeIdx + 1}`}
-                              className="w-full h-full object-cover pointer-events-none"
-                              referrerPolicy="no-referrer"
-                            />
-                          </motion.div>
-                        </AnimatePresence>
-                      ) : null}
-                    </div>
-
-                    {saurahaPhotos.length > 1 && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={handlePrevSaurahaPhoto}
-                          className="absolute left-0 md:left-2 top-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
-                          aria-label="Previous Sauraha Photo"
-                        >
-                          <ChevronLeft className="w-6 h-6" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleNextSaurahaPhoto}
-                          className="absolute right-0 md:right-2 top-1/2 -translate-y-1/2 w-11 h-11 flex items-center justify-center rounded-full bg-teal-dark hover:bg-brass border border-brass/25 hover:border-teal-dark text-brass hover:text-teal-dark transition-all duration-300 shadow-md transform hover:scale-105 cursor-pointer z-10"
-                          aria-label="Next Sauraha Photo"
-                        >
-                          <ChevronRight className="w-6 h-6" />
-                        </button>
-                      </>
-                    )}
-
-                    {saurahaPhotos.length > 1 && (
-                      <div className="flex items-center justify-between mt-5 px-2">
-                        <span className="text-xs font-mono text-teal-dark/65 font-bold tracking-wide">
-                          {(safeIdx + 1).toString().padStart(2, '0')} <span className="text-brass">/</span> {saurahaPhotos.length.toString().padStart(2, '0')}
-                        </span>
-                        <div className="flex flex-wrap justify-end gap-2">
-                          {saurahaPhotos.map((_, idx) => (
-                            <button
-                              type="button"
-                              key={idx}
-                              onClick={() => {
-                                setSaurahaSlideDirection(idx > safeIdx ? 'right' : 'left');
-                                setSaurahaPhotoIndex(idx);
-                              }}
-                              className={`h-2 rounded-full transition-all duration-300 cursor-pointer ${idx === safeIdx ? 'bg-brass w-8 border border-teal-dark/30' : 'bg-teal-dark/20 w-2 hover:bg-teal-dark/50'}`}
-                              aria-label={`Go to Sauraha photo ${idx + 1}`}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
             </div>
           </div>
         </motion.div>
@@ -2689,34 +2382,6 @@ export default function App() {
               Whether you are visiting Sauraha for an exciting jungle adventure, a peaceful family holiday, a cultural experience or simply a relaxing break, we are here to make your stay comfortable and your journey easier. At Safari Wildlife Lodge &amp; Camp, your experience matters to us.
             </p>
           </div>
-
-          {/* Hotel Owner Photo Box & Name */}
-          <div className="pt-4 flex flex-col items-center text-center space-y-3">
-            <div className={`relative w-64 sm:w-72 h-72 sm:h-80 rounded-2xl overflow-hidden border-2 border-brass/40 group ${ownerPhotoImage ? 'shadow-md' : ''}`}>
-              {ownerPhotoImage ? (
-                <>
-                  <img
-                    src={ownerPhotoImage}
-                    alt={ownerName}
-                    className="w-full h-full object-cover object-top transition-transform duration-500 group-hover:scale-105"
-                    referrerPolicy="no-referrer"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setZoomedPhoto({ src: ownerPhotoImage, alt: ownerName })}
-                    aria-label={`View full photo of ${ownerName}`}
-                    title="View full photo"
-                    className="absolute top-3 right-3 z-20 w-8 h-8 rounded-full bg-teal-dark/80 hover:bg-brass text-warm-white hover:text-teal-dark border border-brass/40 backdrop-blur-sm flex items-center justify-center shadow-md transition-all cursor-pointer"
-                  >
-                    <Eye className="w-4 h-4" />
-                  </button>
-                </>
-              ) : null}
-            </div>
-            <h3 className="font-serif text-xl sm:text-2xl font-bold text-teal-dark tracking-tight">
-              {ownerName}
-            </h3>
-          </div>
         </motion.div>
       </section>
 
@@ -3023,8 +2688,6 @@ export default function App() {
                   </div>
                 </div>
 
-
-
               </div>
             </motion.div>
 
@@ -3158,8 +2821,8 @@ export default function App() {
               <div className="rounded-xl overflow-hidden shadow-md border border-brass/25 bg-warm-cream/20">
                 <div className="h-80 sm:h-96 relative w-full">
                   <iframe
-                    title="Safariwildlife lodge and camp Location Map"
-                    src="https://www.google.com/maps/embed?origin=mfe&pb=!1m3!2m1!1sSafariwildlife+lodge+and+camp,+Ratnanagar!6i17"
+                    title="Safari Wildlife Lodge & Camp Location Map"
+                    src="https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d1768.2!2d84.4992284!3d27.5744678!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x3994ef03707a2cd3%3A0x89f764f394f149c2!2sSafariwildlife%20lodge%20and%20camp!5e0!3m2!1sen!2snp!4v1700000000000"
                     className="w-full h-full border-0"
                     allowFullScreen={true}
                     loading="lazy"
@@ -3169,7 +2832,7 @@ export default function App() {
                 <div className="px-4 py-3 bg-[#f4f7f9] border-t border-brass/15 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
                   <span className="text-teal-dark/80 flex items-center gap-1.5">
                     <MapPin className="w-3.5 h-3.5 text-brass shrink-0" />
-                    <span>Safariwildlife lodge and camp, Museum, bacheuli road, Ratnanagar 00977</span>
+                    <span>Museum, Bacheuli Road, Ratnanagar 00977, Chitwan</span>
                   </span>
                   <a
                     href="https://www.google.com/maps/place/Safariwildlife+lodge+and+camp/@27.5744678,84.4992284,17z/data=!4m6!3m5!1s0x3994ef03707a2cd3:0x89f764f394f149c2!8m2!3d27.5744678!4d84.4992284!16s%2Fg%2F11c5sjm13f"
@@ -3395,7 +3058,6 @@ export default function App() {
           <button
             onClick={() => {
               setIsAdminPanelOpen(prev => !prev);
-              refreshEnquiries();
             }}
             className="flex items-center gap-2 bg-zinc-950 text-white hover:text-brass hover:bg-zinc-900 px-4 py-2.5 rounded-full border border-brass/45 hover:border-brass/80 shadow-2xl transition-all font-mono text-[10px] uppercase font-bold tracking-widest cursor-pointer group"
           >
@@ -3498,24 +3160,22 @@ export default function App() {
 
             {/* Tab Nav */}
             <div className="bg-zinc-900/60 px-6 py-2 border-b border-zinc-800 flex gap-1 overflow-x-auto whitespace-nowrap scrollbar-none shrink-0">
-              {(['rooms', 'gallery', 'amenities', 'hero', 'reviews', 'leads'] as const).map((tab) => {
+              {(['home', 'rooms', 'tour', 'dining', 'amenities', 'gallery', 'reviews', 'contact'] as const).map((tab) => {
                 const isActive = adminTab === tab;
-                const leadCount = activeBookings.length + enquiries.length;
                 const labels = {
-                  rooms: '🏨 Manage Suites',
-                  gallery: '🖼️ Photo Gallery',
-                  amenities: '✨ Manage Amenities',
-                  hero: '🌅 Logo, Banners & Highlights',
-                  reviews: '⭐ Manage Reviews',
-                  leads: `📋 Bookings${leadCount > 0 ? ` (${leadCount})` : ''}`
+                  home: '🏠 Home & Logo',
+                  rooms: '🏨 Suites',
+                  tour: '🎬 Hotel Tour',
+                  dining: '🍽️ Dining',
+                  amenities: '✨ Amenities',
+                  gallery: '🖼️ Gallery',
+                  reviews: '⭐ Reviews',
+                  contact: '📞 Contact & Social'
                 };
                 return (
                   <button
                     key={tab}
-                    onClick={() => {
-                      setAdminTab(tab);
-                      if (tab === 'leads') refreshEnquiries();
-                    }}
+                    onClick={() => setAdminTab(tab)}
                     className={`px-4 py-2 rounded font-mono text-xs uppercase tracking-wider font-bold transition cursor-pointer shrink-0 ${
                       isActive 
                         ? 'bg-brass text-teal-dark font-black' 
@@ -3541,8 +3201,8 @@ export default function App() {
                   >
                     <div className="flex justify-between items-center bg-zinc-900/40 p-3 rounded border border-zinc-800">
                       <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Live Active Accommodations ({rooms.length})</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Changes instantly update listing views, rates, and search outcomes.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Handcrafted Suites ({rooms.length})</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Manage the room cards, prices, and photos shown in the Suites section.</p>
                       </div>
                       <button
                         onClick={startAddRoom}
@@ -3864,8 +3524,8 @@ export default function App() {
                   >
                     <div className="flex flex-wrap justify-between items-center gap-2 bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
                       <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Photo Gallery Box – Explore Our Lodge Grounds ({galleryItems.length} Photos)</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Controls ONLY the Photo Gallery slider (&quot;Explore Our Lodge Grounds&quot;). Separate from the Discover Sauraha Highlights box.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Gallery – Explore Our Lodge Grounds ({galleryItems.length} Photos)</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Manage the photos displayed in the Gallery slider (&quot;Explore Our Lodge Grounds&quot;).</p>
                       </div>
                       <button
                         onClick={startAddGallery}
@@ -4063,8 +3723,8 @@ export default function App() {
                   >
                     <div className="flex justify-between items-center bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
                       <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Lodge Amenities & Services ({amenities.length})</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Manage the list of included free and paid services displayed on the front page.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Included Amenities &amp; Services ({amenities.length})</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono font-normal">Manage the free and paid services displayed in the Amenities section.</p>
                       </div>
                       {editingAmenityId === null && (
                         <button
@@ -4293,9 +3953,9 @@ export default function App() {
                   </motion.div>
                 )}
 
-                {adminTab === 'hero' && (
+                {adminTab === 'home' && (
                   <motion.div
-                    key="hero"
+                    key="home"
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0, y: -10 }}
@@ -4305,7 +3965,7 @@ export default function App() {
                     <div className="space-y-4">
                       <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
                         <h4 className="font-serif text-base font-bold text-zinc-100">Lodge Brand Logo & Identity</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Customize the primary circular logo brand icon displayed across the website headers and navigation bar.</p>
+                        <p className="text-[11px] text-zinc-400 font-mono">Customize the circular brand logo displayed in the website header and navigation bar.</p>
                       </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-zinc-900/40 p-6 rounded-lg border border-zinc-800">
@@ -4373,429 +4033,14 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Owner Photo & Name Section */}
-                    <div className="space-y-4">
-                      <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Hotel Owner Photo &amp; Name</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Upload the owner photo and set his name displayed below the welcome commitment section.</p>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-zinc-900/40 p-6 rounded-lg border border-zinc-800">
-                        <div className="space-y-3">
-                          <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Owner Photo</span>
-                          <div className="flex items-center justify-center bg-zinc-950 rounded-lg border border-zinc-800 h-[145px] overflow-hidden">
-                            {ownerPhotoImage ? (
-                              <img
-                                src={ownerPhotoImage}
-                                alt="Active Owner Photo"
-                                className="w-full h-full object-cover object-top"
-                                referrerPolicy="no-referrer"
-                              />
-                            ) : (
-                              <span className="text-[11px] font-mono text-zinc-500">No owner photo uploaded</span>
-                            )}
-                          </div>
-                          <div>
-                            <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 mb-1 font-semibold">Owner Name</label>
-                            <input
-                              type="text"
-                              value={ownerName}
-                              onChange={(e) => {
-                                setOwnerName(e.target.value);
-                                localStorage.setItem('safari_dynamic_owner_name', e.target.value);
-                                markConfigDirty();
-                              }}
-                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass/50 focus:outline-none font-mono text-xs"
-                              placeholder="Enter hotel owner name"
-                            />
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            {ownerPhotoImage && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOwnerPhotoImage('');
-                                  localStorage.removeItem('safari_dynamic_owner_photo');
-                                  markConfigDirty();
-                                  triggerAdminStatus('🗑️ Owner photo removed!');
-                                }}
-                                className="px-3 py-1.5 bg-red-950/60 hover:bg-red-900/70 text-red-200 border border-red-800/50 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                              >
-                                Remove Photo
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOwnerPhotoImage('');
-                                localStorage.removeItem('safari_dynamic_owner_photo');
-                                setOwnerName(DEFAULT_OWNER_NAME);
-                                localStorage.removeItem('safari_dynamic_owner_name');
-                                markConfigDirty();
-                                triggerAdminStatus('🔄 Owner photo cleared and name restored to default!');
-                              }}
-                              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                            >
-                              Reset to Default
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="space-y-4">
-                          <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Owner Photo</span>
-                          <div className="flex flex-col justify-center items-center border border-dashed border-zinc-700 hover:border-brass/50 rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[145px] bg-zinc-950/50">
-                            <input
-                              type="file"
-                              accept="image/*"
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  processAndSetImage(file, (base64) => {
-                                    setOwnerPhotoImage(base64);
-                                    safeSetLocalStorage('safari_dynamic_owner_photo', base64);
-                                    markConfigDirty();
-                                    triggerAdminStatus('🎉 Owner photo updated!');
-                                  });
-                                }
-                                e.target.value = '';
-                              }}
-                              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                              id="owner-photo-upload-input"
-                            />
-                            <Upload className={`w-8 h-8 mb-2.5 text-zinc-400 group-hover:text-brass transition-all ${compressingImage ? 'animate-bounce text-brass' : ''}`} />
-                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
-                              {compressingImage ? 'UPLOADING...' : 'UPLOAD OWNER PHOTO'}
-                            </span>
-                            <span className="text-[9px] text-zinc-500 font-mono mt-1.5">Supports JPG, PNG, or WebP portraits</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Dining Area Photos (3 Photos) */}
-                    <div className="space-y-4">
-                      <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h4 className="font-serif text-base font-bold text-zinc-100">Safari Dining Area Photos (3 Photos)</h4>
-                          <p className="text-[11px] text-zinc-400 font-mono">Upload or paste URLs for the 3 photos displayed in the Safari Dining Area photo box.</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDiningPhotos(DEFAULT_DINING_PHOTOS);
-                            localStorage.removeItem('safari_dynamic_dining_photos');
-                            markConfigDirty();
-                            triggerAdminStatus('🔄 Dining area photos cleared!');
-                          }}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                        >
-                          Reset Dining Photos
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-zinc-900/40 p-5 rounded-lg border border-zinc-800">
-                        {diningPhotos.map((photo, dIdx) => (
-                          <div key={dIdx} className="space-y-2.5 bg-zinc-950 p-3 rounded border border-zinc-800">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[10px] font-mono uppercase tracking-wider text-brass font-bold block">
-                                Dining Photo {dIdx + 1}
-                              </span>
-                              {photo && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDiningPhotos(prev => {
-                                      const next = [...prev];
-                                      next[dIdx] = '';
-                                      safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
-                                      return next;
-                                    });
-                                    markConfigDirty();
-                                    triggerAdminStatus(`🗑️ Dining photo ${dIdx + 1} removed!`);
-                                  }}
-                                  className="text-[9px] font-mono uppercase text-red-400 hover:text-red-300 font-bold cursor-pointer"
-                                >
-                                  Remove
-                                </button>
-                              )}
-                            </div>
-                            <div className="h-28 rounded overflow-hidden border border-zinc-800 bg-zinc-900 flex items-center justify-center">
-                              {photo ? (
-                                <img
-                                  src={photo}
-                                  alt={`Dining Preview ${dIdx + 1}`}
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                />
-                              ) : (
-                                <span className="text-[10px] font-mono text-zinc-500">Empty slot</span>
-                              )}
-                            </div>
-                            <label className="block w-full text-center py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-[10px] uppercase font-bold rounded cursor-pointer transition">
-                              Upload Photo {dIdx + 1}
-                              <input
-                                type="file"
-                                accept="image/*"
-                                className="hidden"
-                                onChange={(e) => {
-                                  const file = e.target.files?.[0];
-                                  if (file) {
-                                    processAndSetImage(file, (base64) => {
-                                      setDiningPhotos(prev => {
-                                        const next = [...prev];
-                                        next[dIdx] = base64;
-                                        safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
-                                        return next;
-                                      });
-                                      markConfigDirty();
-                                    });
-                                  }
-                                  e.target.value = '';
-                                }}
-                              />
-                            </label>
-                            <input
-                              type="text"
-                              value={photo.startsWith('data:') ? '' : photo}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setDiningPhotos(prev => {
-                                  const next = [...prev];
-                                  next[dIdx] = val;
-                                  safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
-                                  return next;
-                                });
-                                markConfigDirty();
-                              }}
-                              className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-[10px]"
-                              placeholder="Or paste photo URL..."
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* Highlights Section Photo Box (Discover Sauraha) */}
-                    <div className="space-y-4">
-                      <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h4 className="font-serif text-base font-bold text-zinc-100">Highlights Photo Box – Discover Sauraha ({saurahaPhotos.length} Photos)</h4>
-                          <p className="text-[11px] text-zinc-400 font-mono">Controls ONLY the Highlights section photo box (&quot;Discover Sauraha&quot;). Separate from the Photo Gallery tab.</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleResetSaurahaPhotos}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
-                        >
-                          Reset Highlights Photos
-                        </button>
-                      </div>
-
-                      <div className="bg-zinc-900/40 p-5 rounded-lg border border-zinc-800 space-y-4">
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-4 text-center group transition cursor-pointer relative min-h-[115px] bg-zinc-950/60">
-                            <input
-                              type="file"
-                              accept="image/*"
-                              multiple
-                              onChange={(e) => {
-                                handleSaurahaMultiUpload(e.target.files);
-                                e.target.value = '';
-                              }}
-                              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                              id="sauraha-banner-tab-upload-input"
-                            />
-                            <Upload className={`w-6 h-6 mb-1.5 text-brass transition-all ${compressingImage ? 'animate-bounce' : ''}`} />
-                            <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 font-bold block">
-                              {compressingImage ? 'UPLOADING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE PHOTOS'}
-                            </span>
-                            <span className="text-[9px] text-zinc-400 font-mono mt-1">Original quality upload (no compression) • Highlights Box only</span>
-                          </div>
-
-                          <div className="flex flex-col justify-center space-y-2 bg-zinc-950/60 p-4 rounded-lg border border-zinc-800">
-                            <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-semibold">Or Add Photo via Web URL</label>
-                            <div className="flex gap-2">
-                              <input
-                                type="text"
-                                value={saurahaPhotoUrlInput}
-                                onChange={(e) => setSaurahaPhotoUrlInput(e.target.value)}
-                                className="flex-1 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
-                                placeholder="https://..."
-                              />
-                              <button
-                                type="button"
-                                onClick={handleAddSaurahaPhotoUrl}
-                                className="px-3 py-1.5 bg-brass hover:bg-brass-light text-teal-dark font-mono text-[10px] uppercase font-bold rounded cursor-pointer shrink-0"
-                              >
-                                Add Photo
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-                          {saurahaPhotos.map((photo, idx) => (
-                            <div key={idx} className="bg-zinc-950 rounded border border-zinc-800 p-2 flex flex-col justify-between group">
-                              <div className="relative aspect-video rounded overflow-hidden bg-zinc-900 mb-2">
-                                <img
-                                  src={photo}
-                                  alt={`Sauraha Preview ${idx + 1}`}
-                                  className="w-full h-full object-cover"
-                                  referrerPolicy="no-referrer"
-                                />
-                                <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-brass font-mono text-[9px] font-bold">
-                                  #{idx + 1}
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteSaurahaPhoto(idx)}
-                                className="w-full py-1 bg-zinc-900 hover:bg-red-950/60 text-red-400 hover:text-red-300 border border-zinc-800 rounded font-mono text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                Remove
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Our New updates Video Section */}
-                    <div className="space-y-4">
-                      <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h4 className="font-serif text-base font-bold text-zinc-100">Our Hotel Tour And Updates Video</h4>
-                          <p className="text-[11px] text-zinc-400 font-mono">Upload a video from your device for the &quot;Our Hotel Tour And Updates&quot; section below the Rooms section.</p>
-                        </div>
-                        {updatesVideoUrl && (
-                          <button
-                            type="button"
-                            onClick={handleClearUpdatesVideo}
-                            className="px-3 py-1.5 bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-800/60 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer flex items-center gap-1.5"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            Remove Video
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-zinc-900/40 p-6 rounded-lg border border-zinc-800">
-                        <div className="space-y-2">
-                          <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Video Preview</span>
-                          <div className="rounded-lg overflow-hidden border border-zinc-800 aspect-video bg-zinc-950 flex items-center justify-center">
-                            {updatesVideoUrl ? (() => {
-                              const tourMedia = resolveHeroVideoMedia(updatesVideoUrl);
-                              if (tourMedia.isYoutube) {
-                                return (
-                                  <iframe
-                                    key={tourMedia.src}
-                                    src={tourMedia.src}
-                                    title="Tour Video Preview"
-                                    allow="autoplay; encrypted-media"
-                                    className="w-full h-full border-0"
-                                  />
-                                );
-                              }
-                              return (
-                                <video
-                                  key={tourMedia.src}
-                                  src={tourMedia.src}
-                                  controls
-                                  playsInline
-                                  preload="metadata"
-                                  className="w-full h-full object-cover"
-                                />
-                              );
-                            })() : (
-                              <span className="text-[11px] font-mono text-zinc-500 px-4 text-center">No video uploaded yet</span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="space-y-3">
-                          <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Video from Device</span>
-                          <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[125px] bg-zinc-950/60">
-                            <input
-                              type="file"
-                              accept="video/mp4,video/webm,video/quicktime,video/*"
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  handleUpdatesVideoUpload(file);
-                                }
-                                e.target.value = '';
-                              }}
-                              className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-                              id="updates-video-upload-input"
-                            />
-                            <Video className={`w-8 h-8 mb-2.5 text-brass group-hover:scale-110 transition-all ${uploadingUpdatesVideo ? 'animate-bounce' : ''}`} />
-                            <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
-                              {uploadingUpdatesVideo ? 'SAVING VIDEO...' : 'UPLOAD VIDEO FROM DEVICE'}
-                            </span>
-                            <span className="text-[9px] text-zinc-400 font-mono mt-1.5">Supports MP4, WebM, MOV video files</span>
-                          </div>
-                          <div className="space-y-1">
-                            <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-medium">Or paste direct video URL (MP4 / WebM / YouTube):</label>
-                            <input
-                              type="text"
-                              value={updatesVideoUrl.startsWith('blob:') ? '' : updatesVideoUrl}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (updatesVideoBlobUrlRef.current) {
-                                  URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
-                                  updatesVideoBlobUrlRef.current = null;
-                                }
-                                setUpdatesVideoUrl(val);
-                                if (val.trim()) {
-                                  localStorage.setItem('safari_dynamic_updates_video', val.trim());
-                                } else {
-                                  localStorage.removeItem('safari_dynamic_updates_video');
-                                }
-                                markConfigDirty();
-                                clearUpdatesVideoFromIDB().catch(() => {});
-                              }}
-                              className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
-                              placeholder="https://example.com/hotel-tour.mp4 or YouTube link"
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Gmail Target Coordinates */}
-                    <div className="space-y-4">
-                      <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                        <h4 className="font-serif text-base font-bold text-zinc-100">✉️ Gmail Coordinates for Wilderness Enquiries</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Specify the destination Gmail mailbox where contact form entries and custom booking inquiries should be dispatched.</p>
-                      </div>
-
-                      <div className="bg-zinc-900/40 p-6 rounded-lg border border-zinc-800 space-y-4 max-w-3xl">
-                        <div>
-                          <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 mb-1 font-semibold">Destination Gmail Address</label>
-                          <input
-                            type="email"
-                            value={gmailEnquiryTarget}
-                            onChange={(e) => {
-                              setGmailEnquiryTarget(e.target.value);
-                              localStorage.setItem('safari_enquiry_gmail', e.target.value);
-                              markConfigDirty();
-                            }}
-                            className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-1.5 text-zinc-100 placeholder-zinc-700 focus:border-brass/50 focus:outline-none font-mono text-xs"
-                            placeholder="e.g. safarilodgechitwan@gmail.com"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
                     {/* Separator line */}
                     <hr className="border-zinc-800" />
 
                     {/* Hero Background Banner Section */}
                     <div className="space-y-4">
                       <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Hero Section Background (Image or Video)</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Upload a looping background video (MP4/WebM/MOV) or customize the welcome banner image on your homepage.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Home Hero Background (Image or Video)</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Upload a looping background video (MP4/WebM/MOV) or background photo for the top Home section.</p>
                       </div>
                     </div>
 
@@ -4846,7 +4091,7 @@ export default function App() {
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/80 to-transparent flex items-end p-4 pointer-events-none">
                             <div>
-                              <p className="text-warm-white font-serif font-bold text-sm">Chitwan Wilderness Resort</p>
+                              <p className="text-warm-white font-serif font-bold text-sm">Safari Wildlife Lodge &amp; Camp</p>
                               <p className="text-zinc-400 font-mono text-[9px] truncate max-w-xs">
                                 {heroBgVideo
                                   ? (heroBgVideo.startsWith('blob:') ? 'Uploaded Background Video File' : heroBgVideo)
@@ -5016,15 +4261,242 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+                  </motion.div>
+                )}
 
-                    {/* Separator line */}
-                    <hr className="border-zinc-800" />
+                {adminTab === 'tour' && (
+                  <motion.div
+                    key="tour"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -10 }}
+                    className="space-y-6 max-w-4xl"
+                  >
+                    <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Our Hotel Tour And Updates Video</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Manage the video shown in the &quot;Our Hotel Tour And Updates&quot; section right below Suites.</p>
+                      </div>
+                      {updatesVideoUrl && (
+                        <button
+                          type="button"
+                          onClick={handleClearUpdatesVideo}
+                          className="px-3 py-1.5 bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-800/60 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Remove Video
+                        </button>
+                      )}
+                    </div>
 
-                    {/* Social Media Links Section */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-zinc-900/40 p-6 rounded-lg border border-zinc-800">
+                      <div className="space-y-2">
+                        <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Active Video Preview</span>
+                        <div className="rounded-lg overflow-hidden border border-zinc-800 aspect-video bg-zinc-950 flex items-center justify-center">
+                          {updatesVideoUrl ? (() => {
+                            const tourMedia = resolveHeroVideoMedia(updatesVideoUrl);
+                            if (tourMedia.isYoutube) {
+                              return (
+                                <iframe
+                                  key={tourMedia.src}
+                                  src={tourMedia.src}
+                                  title="Tour Video Preview"
+                                  allow="autoplay; encrypted-media"
+                                  className="w-full h-full border-0"
+                                />
+                              );
+                            }
+                            return (
+                              <video
+                                key={tourMedia.src}
+                                src={tourMedia.src}
+                                controls
+                                playsInline
+                                preload="metadata"
+                                className="w-full h-full object-cover"
+                              />
+                            );
+                          })() : (
+                            <span className="text-[11px] font-mono text-zinc-500 px-4 text-center">No video uploaded yet</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-3">
+                        <span className="text-[11px] font-mono uppercase tracking-wider text-zinc-400 font-semibold block">Upload Video from Device</span>
+                        <div className="flex flex-col justify-center items-center border border-dashed border-brass/40 hover:border-brass rounded-lg p-5 text-center group transition cursor-pointer relative min-h-[125px] bg-zinc-950/60">
+                          <input
+                            type="file"
+                            accept="video/mp4,video/webm,video/quicktime,video/*"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) {
+                                handleUpdatesVideoUpload(file);
+                              }
+                              e.target.value = '';
+                            }}
+                            className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                            id="updates-video-upload-input"
+                          />
+                          <Video className={`w-8 h-8 mb-2.5 text-brass group-hover:scale-110 transition-all ${uploadingUpdatesVideo ? 'animate-bounce' : ''}`} />
+                          <span className="text-[11.5px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
+                            {uploadingUpdatesVideo ? 'SAVING VIDEO...' : 'UPLOAD VIDEO FROM DEVICE'}
+                          </span>
+                          <span className="text-[9px] text-zinc-400 font-mono mt-1.5">Supports MP4, WebM, MOV video files</span>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="block text-[10px] font-mono uppercase tracking-wider text-zinc-400 font-medium">Or paste direct video URL (MP4 / WebM / YouTube):</label>
+                          <input
+                            type="text"
+                            value={updatesVideoUrl.startsWith('blob:') ? '' : updatesVideoUrl}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (updatesVideoBlobUrlRef.current) {
+                                URL.revokeObjectURL(updatesVideoBlobUrlRef.current);
+                                updatesVideoBlobUrlRef.current = null;
+                              }
+                              setUpdatesVideoUrl(val);
+                              if (val.trim()) {
+                                localStorage.setItem('safari_dynamic_updates_video', val.trim());
+                              } else {
+                                localStorage.removeItem('safari_dynamic_updates_video');
+                              }
+                              markConfigDirty();
+                              clearUpdatesVideoFromIDB().catch(() => {});
+                            }}
+                            className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-warm-white placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-xs"
+                            placeholder="https://example.com/hotel-tour.mp4 or YouTube link"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+
+                {adminTab === 'dining' && (
+                  <motion.div
+                    key="dining"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -10 }}
+                    className="space-y-6 max-w-4xl"
+                  >
+                    <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Safari Dining Area Photos (6 Photos)</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Upload or paste URLs for up to 6 photos displayed in the Safari Dining Area section.</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDiningPhotos(DEFAULT_DINING_PHOTOS);
+                          setDiningPhotoIndex(0);
+                          localStorage.removeItem('safari_dynamic_dining_photos');
+                          markConfigDirty();
+                          triggerAdminStatus('🔄 Dining area photos cleared!');
+                        }}
+                        className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
+                      >
+                        Reset Dining Photos
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-zinc-900/40 p-5 rounded-lg border border-zinc-800">
+                      {diningPhotos.map((photo, dIdx) => (
+                        <div key={dIdx} className="space-y-2.5 bg-zinc-950 p-3 rounded border border-zinc-800">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-mono uppercase tracking-wider text-brass font-bold block">
+                              Dining Photo {dIdx + 1}
+                            </span>
+                            {photo && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDiningPhotos(prev => {
+                                    const next = [...prev];
+                                    next[dIdx] = '';
+                                    safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
+                                    return next;
+                                  });
+                                  markConfigDirty();
+                                  triggerAdminStatus(`🗑️ Dining photo ${dIdx + 1} removed!`);
+                                }}
+                                className="text-[9px] font-mono uppercase text-red-400 hover:text-red-300 font-bold cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                          <div className="h-28 rounded overflow-hidden border border-zinc-800 bg-zinc-900 flex items-center justify-center">
+                            {photo ? (
+                              <img
+                                src={photo}
+                                alt={`Dining Preview ${dIdx + 1}`}
+                                className="w-full h-full object-cover"
+                                referrerPolicy="no-referrer"
+                              />
+                            ) : (
+                              <span className="text-[10px] font-mono text-zinc-500">Empty slot</span>
+                            )}
+                          </div>
+                          <label className="block w-full text-center py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-mono text-[10px] uppercase font-bold rounded cursor-pointer transition">
+                            Upload Photo {dIdx + 1}
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) {
+                                  processAndSetImage(file, (base64) => {
+                                    setDiningPhotos(prev => {
+                                      const next = [...prev];
+                                      next[dIdx] = base64;
+                                      safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
+                                      return next;
+                                    });
+                                    markConfigDirty();
+                                  });
+                                }
+                                e.target.value = '';
+                              }}
+                            />
+                          </label>
+                          <input
+                            type="text"
+                            value={photo.startsWith('data:') ? '' : photo}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setDiningPhotos(prev => {
+                                const next = [...prev];
+                                next[dIdx] = val;
+                                safeSetLocalStorage('safari_dynamic_dining_photos', JSON.stringify(next));
+                                return next;
+                              });
+                              markConfigDirty();
+                            }}
+                            className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1 text-zinc-100 placeholder-zinc-600 focus:border-brass focus:outline-none font-mono text-[10px]"
+                            placeholder="Or paste photo URL..."
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </motion.div>
+                )}
+
+                {adminTab === 'contact' && (
+                  <motion.div
+                    key="contact"
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -10 }}
+                    className="space-y-8 max-w-4xl"
+                  >
+                    {/* Social Media & WhatsApp Links */}
                     <div className="space-y-4">
                       <div className="bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Social Media Coordinates</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Link your digital channels so guests can follow your wilderness adventure streams directly from the footer.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Social Media &amp; WhatsApp Links</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Manage the Instagram, Facebook, and TikTok links above the map box in the Contact section and the floating WhatsApp button.</p>
                       </div>
 
                       <div className="bg-zinc-900/40 p-6 rounded-lg border border-zinc-800 space-y-4 max-w-3xl">
@@ -5103,7 +4575,7 @@ export default function App() {
                               localStorage.removeItem('safari_social_tiktok');
                               localStorage.removeItem('safari_social_whatsapp');
                               markConfigDirty();
-                              triggerAdminStatus('🔄 Social coordinates reset to defaults!');
+                              triggerAdminStatus('🔄 Social links reset to defaults!');
                             }}
                             className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 hover:text-white font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer"
                           >
@@ -5125,8 +4597,8 @@ export default function App() {
                   >
                     <div className="flex justify-between items-center bg-zinc-900/40 p-3 rounded border border-zinc-800">
                       <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">Guest Reviews & Testimonials ({testimonials.length})</h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">Manage unedited guest memoirs featured on the main landing page slider.</p>
+                        <h4 className="font-serif text-base font-bold text-zinc-100">Guest Reviews – What Our Guests Say ({testimonials.length})</h4>
+                        <p className="text-[11px] text-zinc-400 font-mono">Manage guest reviews shown in the &quot;What Our Guests Say&quot; slider.</p>
                       </div>
                       <button
                         onClick={startAddTestimonial}
@@ -5268,106 +4740,6 @@ export default function App() {
                   </motion.div>
                 )}
 
-                {adminTab === 'leads' && (
-                  <motion.div
-                    key="leads"
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -10 }}
-                    className="space-y-6"
-                  >
-                    <div className="flex flex-wrap justify-between items-center gap-2 bg-zinc-900/40 p-3.5 rounded border border-zinc-800">
-                      <div>
-                        <h4 className="font-serif text-base font-bold text-zinc-100">
-                          Device Bookings ({activeBookings.length}) &amp; Contact Enquiries ({enquiries.length})
-                        </h4>
-                        <p className="text-[11px] text-zinc-400 font-mono">
-                          Reservations and contact messages submitted on this browser.
-                        </p>
-                      </div>
-                      {(activeBookings.length > 0 || enquiries.length > 0) && (
-                        <button
-                          type="button"
-                          onClick={clearAllLeads}
-                          className="px-3 py-1.5 bg-red-950/70 hover:bg-red-900/80 text-red-200 border border-red-800/60 font-mono text-[10px] uppercase font-bold rounded tracking-wider transition cursor-pointer flex items-center gap-1.5"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                          Clear All Leads
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                      {/* Bookings Column */}
-                      <div className="space-y-3">
-                        <h5 className="font-mono text-xs uppercase tracking-widest text-brass font-bold">
-                          Room Reservations ({activeBookings.length})
-                        </h5>
-                        {activeBookings.length === 0 ? (
-                          <div className="bg-zinc-900/40 border border-zinc-800 rounded-lg p-6 text-center text-xs font-mono text-zinc-500">
-                            No room bookings recorded on this device yet.
-                          </div>
-                        ) : (
-                          activeBookings.map((b) => (
-                            <div key={b.id} className="bg-zinc-900/50 border border-zinc-800 rounded-lg p-4 space-y-2">
-                              <div className="flex items-start justify-between gap-2">
-                                <div>
-                                  <h6 className="font-serif font-bold text-zinc-100 text-sm">{b.guestName}</h6>
-                                  <p className="text-[11px] font-mono text-brass">{b.roomName} • Rs {b.pricingNpr.toLocaleString('en-NP')}</p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => deleteBooking(b.id)}
-                                  className="text-[10px] font-mono text-red-400 hover:text-red-300 font-bold cursor-pointer flex items-center gap-1"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  Delete
-                                </button>
-                              </div>
-                              <div className="text-[11px] font-mono text-zinc-400 space-y-0.5">
-                                <p>Contact: {b.contactValue}</p>
-                                <p>Dates: {b.checkIn} → {b.checkOut} ({b.guestsCount} guests)</p>
-                                {b.message && <p className="text-zinc-300 italic pt-1">&quot;{b.message}&quot;</p>}
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      {/* Enquiries Column */}
-                      <div className="space-y-3">
-                        <h5 className="font-mono text-xs uppercase tracking-widest text-brass font-bold">
-                          Contact Form Enquiries ({enquiries.length})
-                        </h5>
-                        {enquiries.length === 0 ? (
-                          <div className="bg-zinc-900/40 border border-zinc-800 rounded-lg p-6 text-center text-xs font-mono text-zinc-500">
-                            No contact enquiries recorded on this device yet.
-                          </div>
-                        ) : (
-                          enquiries.map((enq) => (
-                            <div key={enq.id} className="bg-zinc-900/50 border border-zinc-800 rounded-lg p-4 space-y-2">
-                              <div className="flex items-start justify-between gap-2">
-                                <div>
-                                  <h6 className="font-serif font-bold text-zinc-100 text-sm">{enq.name}</h6>
-                                  <p className="text-[11px] font-mono text-brass">{enq.email}</p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => deleteEnquiry(enq.id)}
-                                  className="text-[10px] font-mono text-red-400 hover:text-red-300 font-bold cursor-pointer flex items-center gap-1"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  Delete
-                                </button>
-                              </div>
-                              <p className="text-xs text-zinc-300 leading-relaxed">{enq.message}</p>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
               </AnimatePresence>
             </div>
           </motion.div>
