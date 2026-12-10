@@ -76,6 +76,174 @@ function ensureUploadsDirWritable($uploadsDir) {
     }
 }
 
+function optimizeImageFileInPlace($filePath, $ext, $maxDim = 2560) {
+    if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp'], true)) {
+        return false;
+    }
+    if (!function_exists('imagecreatefromstring') || !is_file($filePath)) {
+        return false;
+    }
+    $origSize = (int)@filesize($filePath);
+    if ($origSize <= 500 * 1024) {
+        return false;
+    }
+    $raw = @file_get_contents($filePath);
+    if ($raw === false) {
+        return false;
+    }
+    $img = @imagecreatefromstring($raw);
+    unset($raw);
+    if (!$img) {
+        return false;
+    }
+
+    if (($ext === 'jpg' || $ext === 'jpeg') && function_exists('exif_read_data')) {
+        $exif = @exif_read_data($filePath);
+        if (is_array($exif) && !empty($exif['Orientation'])) {
+            $ori = (int)$exif['Orientation'];
+            if ($ori === 3) $img = @imagerotate($img, 180, 0) ?: $img;
+            elseif ($ori === 6) $img = @imagerotate($img, -90, 0) ?: $img;
+            elseif ($ori === 8) $img = @imagerotate($img, 90, 0) ?: $img;
+        }
+    }
+
+    $w = imagesx($img);
+    $h = imagesy($img);
+    if ($w <= 0 || $h <= 0) {
+        imagedestroy($img);
+        return false;
+    }
+
+    $targetImg = $img;
+    if ($w > $maxDim || $h > $maxDim) {
+        $scale = min($maxDim / $w, $maxDim / $h);
+        $nw = max(1, (int)round($w * $scale));
+        $nh = max(1, (int)round($h * $scale));
+        $resized = imagecreatetruecolor($nw, $nh);
+        if ($resized) {
+            if ($ext === 'png' || $ext === 'webp') {
+                imagealphablending($resized, false);
+                imagesavealpha($resized, true);
+                $transparent = imagecolorallocatealpha($resized, 0, 0, 0, 127);
+                imagefilledrectangle($resized, 0, 0, $nw, $nh, $transparent);
+            }
+            imagecopyresampled($resized, $img, 0, 0, 0, 0, $nw, $nh, $w, $h);
+            imagedestroy($img);
+            $targetImg = $resized;
+        }
+    }
+
+    if ($ext === 'jpg' || $ext === 'jpeg') {
+        @imageinterlace($targetImg, true);
+    }
+
+    $tmpPath = $filePath . '.opt_' . bin2hex(random_bytes(4));
+    $saved = false;
+    if ($ext === 'webp' && function_exists('imagewebp')) {
+        $saved = @imagewebp($targetImg, $tmpPath, 94);
+    } elseif ($ext === 'png') {
+        imagealphablending($targetImg, false);
+        imagesavealpha($targetImg, true);
+        $saved = @imagepng($targetImg, $tmpPath, 6);
+    } else {
+        $saved = @imagejpeg($targetImg, $tmpPath, 92);
+    }
+    imagedestroy($targetImg);
+
+    if ($saved && is_file($tmpPath)) {
+        $newSize = (int)@filesize($tmpPath);
+        if ($newSize > 0 && $newSize < $origSize) {
+            if (@rename($tmpPath, $filePath)) {
+                return true;
+            }
+        }
+        @unlink($tmpPath);
+    }
+    return false;
+}
+
+function findFfmpegBinary() {
+    if (!function_exists('exec')) {
+        return null;
+    }
+    $disabled = array_map('trim', explode(',', (string)ini_get('disable_functions')));
+    if (in_array('exec', $disabled, true)) {
+        return null;
+    }
+    $candidates = ['/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg', '/opt/ffmpeg/bin/ffmpeg', 'ffmpeg'];
+    foreach ($candidates as $bin) {
+        if ($bin !== 'ffmpeg' && @is_executable($bin)) {
+            return $bin;
+        }
+        if ($bin === 'ffmpeg') {
+            $out = [];
+            $code = 1;
+            @exec('command -v ffmpeg 2>/dev/null', $out, $code);
+            if ($code === 0 && !empty($out[0])) {
+                return trim($out[0]);
+            }
+        }
+    }
+    return null;
+}
+
+function optimizeHeroVideoInPlace($filePath, $ext) {
+    if (!in_array($ext, ['mp4', 'mov', 'm4v', 'webm'], true) || !is_file($filePath)) {
+        return ['optimized' => false, 'path' => $filePath];
+    }
+    $origSize = (int)@filesize($filePath);
+    if ($origSize <= 1536 * 1024) {
+        return ['optimized' => false, 'path' => $filePath];
+    }
+    $ffmpeg = findFfmpegBinary();
+    if (!$ffmpeg) {
+        return ['optimized' => false, 'path' => $filePath];
+    }
+
+    @set_time_limit(600);
+    $isWebm = ($ext === 'webm');
+    $targetExt = $isWebm ? 'webm' : 'mp4';
+    $dir = dirname($filePath);
+    $baseNoExt = pathinfo($filePath, PATHINFO_FILENAME);
+    $finalPath = ($ext === $targetExt) ? $filePath : ($dir . '/' . $baseNoExt . '.' . $targetExt);
+    $tmpPath = $dir . '/.vidopt_' . bin2hex(random_bytes(4)) . '.' . $targetExt;
+
+    $escapedBin = escapeshellarg($ffmpeg);
+    $escapedIn = escapeshellarg($filePath);
+    $escapedOut = escapeshellarg($tmpPath);
+
+    if ($isWebm) {
+        $cmd = "{$escapedBin} -y -i {$escapedIn} -an -c:v libvpx-vp9 -crf 20 -b:v 0 -deadline good -cpu-used 4 -vf \"scale='min(1920,iw)':-2\" {$escapedOut} 2>&1";
+    } else {
+        $cmd = "{$escapedBin} -y -i {$escapedIn} -an -c:v libx264 -preset veryfast -crf 18 -profile:v high -level 4.1 -pix_fmt yuv420p -vf \"scale='min(1920,iw)':-2\" -movflags +faststart {$escapedOut} 2>&1";
+    }
+
+    $output = [];
+    $exitCode = 1;
+    @exec($cmd, $output, $exitCode);
+
+    if ($exitCode === 0 && is_file($tmpPath)) {
+        $newSize = (int)@filesize($tmpPath);
+        if ($newSize > 0 && $newSize < $origSize) {
+            if (@rename($tmpPath, $finalPath)) {
+                if ($finalPath !== $filePath && is_file($filePath)) {
+                    @unlink($filePath);
+                }
+                return [
+                    'optimized' => true,
+                    'path' => $finalPath,
+                    'origBytes' => $origSize,
+                    'newBytes' => $newSize
+                ];
+            }
+        }
+    }
+    if (is_file($tmpPath)) {
+        @unlink($tmpPath);
+    }
+    return ['optimized' => false, 'path' => $filePath];
+}
+
 function parsePhpSizeBytes($val) {
     $val = trim((string)$val);
     if ($val === '') return 0;
@@ -248,6 +416,7 @@ if ($method === 'POST' && $action === 'finalize_upload') {
             @unlink($chunkPaths[0]);
             respond(500, ['ok' => false, 'error' => 'Failed to save uploaded file in uploads/']);
         }
+        optimizeImageFileInPlace($targetPath, $ext);
         respond(200, ['ok' => true, 'complete' => true, 'url' => './uploads/' . $finalName]);
     }
 
@@ -274,6 +443,7 @@ if ($method === 'POST' && $action === 'finalize_upload') {
     }
     @fclose($out);
 
+    optimizeImageFileInPlace($targetPath, $ext);
     respond(200, ['ok' => true, 'complete' => true, 'url' => './uploads/' . $finalName]);
 }
 
@@ -318,7 +488,78 @@ if ($method === 'POST' && $action === 'upload') {
         respond(500, ['ok' => false, 'error' => 'Failed to move uploaded file into uploads/']);
     }
 
+    optimizeImageFileInPlace($targetPath, $ext);
+
     respond(200, ['ok' => true, 'url' => './uploads/' . $finalName]);
+}
+
+if ($method === 'POST' && $action === 'optimize_uploads') {
+    ensureUploadsDirWritable($uploadsDir);
+    $optimizedCount = 0;
+    $files = @glob($uploadsDir . '/*') ?: [];
+    foreach ($files as $filePath) {
+        if (!is_file($filePath)) continue;
+        $base = basename($filePath);
+        if (strpos($base, '.') === 0) continue;
+        $ext = strtolower(pathinfo($base, PATHINFO_EXTENSION));
+        if (optimizeImageFileInPlace($filePath, $ext)) {
+            $optimizedCount++;
+            if ($optimizedCount >= 30) break;
+        }
+    }
+    respond(200, ['ok' => true, 'optimizedCount' => $optimizedCount]);
+}
+
+if ($method === 'POST' && $action === 'optimize_hero_video') {
+    ensureUploadsDirWritable($uploadsDir);
+    $rawInput = file_get_contents('php://input');
+    $payload = json_decode($rawInput ?: '', true);
+    $videoUrl = is_array($payload) && isset($payload['url']) ? trim((string)$payload['url']) : '';
+    if ($videoUrl === '' && file_exists($configFile)) {
+        $cfgData = json_decode((string)@file_get_contents($configFile), true);
+        if (is_array($cfgData) && isset($cfgData['heroBgVideo'])) {
+            $videoUrl = trim((string)$cfgData['heroBgVideo']);
+        }
+    }
+
+    if ($videoUrl === '' || (!preg_match('#^(\./)?uploads/[^/]+$#', $videoUrl))) {
+        respond(200, ['ok' => true, 'optimized' => false]);
+    }
+
+    $baseName = basename($videoUrl);
+    if (strpos($baseName, '.') === 0) {
+        respond(400, ['ok' => false, 'error' => 'Invalid filename']);
+    }
+
+    $targetPath = $uploadsDir . '/' . $baseName;
+    if (!is_file($targetPath)) {
+        respond(200, ['ok' => true, 'optimized' => false]);
+    }
+
+    $ext = strtolower(pathinfo($baseName, PATHINFO_EXTENSION));
+    $res = optimizeHeroVideoInPlace($targetPath, $ext);
+    if (!empty($res['optimized'])) {
+        $newUrl = './uploads/' . basename($res['path']);
+        if ($newUrl !== $videoUrl && file_exists($configFile)) {
+            $cfgData = json_decode((string)@file_get_contents($configFile), true);
+            if (is_array($cfgData) && isset($cfgData['heroBgVideo']) && $cfgData['heroBgVideo'] === $videoUrl) {
+                $cfgData['heroBgVideo'] = $newUrl;
+                $encodedCfg = json_encode($cfgData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
+                if ($encodedCfg !== false) {
+                    @file_put_contents($configFile, $encodedCfg . "\n", LOCK_EX);
+                }
+            }
+        }
+        respond(200, [
+            'ok' => true,
+            'optimized' => true,
+            'url' => $newUrl,
+            'origBytes' => $res['origBytes'] ?? 0,
+            'newBytes' => $res['newBytes'] ?? 0
+        ]);
+    }
+
+    respond(200, ['ok' => true, 'optimized' => false, 'url' => $videoUrl]);
 }
 
 if ($method === 'POST' && $action === 'send_booking') {

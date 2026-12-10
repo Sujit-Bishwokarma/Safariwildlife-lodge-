@@ -200,6 +200,29 @@ const PARALLEL_UPLOAD_CONCURRENCY = 4;
 
 // Keeps uploaded videos playing instantaneously from local memory while live visitors stream from ./uploads/...
 const uploadedVideoPreviewCache = new Map<string, string>();
+if (typeof window !== 'undefined') {
+  const preResolved = (window as Window & { __safariHeroVideoBlobMap?: Record<string, string> }).__safariHeroVideoBlobMap;
+  if (preResolved && typeof preResolved === 'object') {
+    Object.entries(preResolved).forEach(([k, v]) => {
+      if (k && v) uploadedVideoPreviewCache.set(k, v);
+    });
+  }
+}
+
+const cleanupWarmHeroVideos = () => {
+  if (typeof window === 'undefined') return;
+  const w = window as Window & { __safariHeroVideoWarmEls?: HTMLVideoElement[] };
+  if (Array.isArray(w.__safariHeroVideoWarmEls) && w.__safariHeroVideoWarmEls.length > 0) {
+    w.__safariHeroVideoWarmEls.forEach((el) => {
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {}
+    });
+    w.__safariHeroVideoWarmEls = [];
+  }
+};
 
 let cachedServerUploadLimits: { perRequestBytes: number; chunkBytes: number } | null = null;
 
@@ -628,6 +651,184 @@ const safeSetLocalStorage = (key: string, value: string) => {
   }
 };
 
+const preloadedImageUrls = new Set<string>();
+const preloadedImageElements: HTMLImageElement[] = [];
+const preloadImageUrl = (url: string | undefined, priority: 'high' | 'auto' = 'auto') => {
+  const clean = (url || '').trim();
+  if (!clean || clean.startsWith('data:') || clean.startsWith('blob:') || preloadedImageUrls.has(clean)) {
+    return;
+  }
+  preloadedImageUrls.add(clean);
+  const img = new Image();
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  if (priority === 'high' && 'fetchPriority' in img) {
+    (img as HTMLImageElement & { fetchPriority?: string }).fetchPriority = 'high';
+  }
+  img.onload = () => {
+    if (typeof img.decode === 'function') {
+      img.decode().catch(() => {});
+    }
+  };
+  img.src = clean;
+  preloadedImageElements.push(img);
+};
+
+// Near-lossless 2K WebP optimization (94% quality, max 2560px) — keeps crisp photographic detail with fast web delivery
+const optimizeImageForWeb = async (file: File, maxDimension = 2560): Promise<File> => {
+  const lowerName = file.name.toLowerCase();
+  if (
+    lowerName.endsWith('.svg') ||
+    lowerName.endsWith('.gif') ||
+    file.type === 'image/svg+xml' ||
+    file.type === 'image/gif' ||
+    file.size <= 180 * 1024
+  ) {
+    return file;
+  }
+
+  try {
+    let sourceWidth = 0;
+    let sourceHeight = 0;
+    let bitmap: ImageBitmap | null = null;
+    let fallbackImg: HTMLImageElement | null = null;
+    let fallbackObjectUrl: string | null = null;
+
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+        sourceWidth = bitmap.width;
+        sourceHeight = bitmap.height;
+      } catch {
+        bitmap = null;
+      }
+    }
+
+    if (!bitmap) {
+      fallbackObjectUrl = URL.createObjectURL(file);
+      fallbackImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = fallbackObjectUrl as string;
+      });
+      sourceWidth = fallbackImg.naturalWidth || fallbackImg.width;
+      sourceHeight = fallbackImg.naturalHeight || fallbackImg.height;
+    }
+
+    if (sourceWidth <= 0 || sourceHeight <= 0) {
+      if (bitmap) bitmap.close();
+      if (fallbackObjectUrl) URL.revokeObjectURL(fallbackObjectUrl);
+      return file;
+    }
+
+    const scale = Math.min(1, maxDimension / Math.max(sourceWidth, sourceHeight));
+    const targetWidth = Math.max(1, Math.round(sourceWidth * scale));
+    const targetHeight = Math.max(1, Math.round(sourceHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      if (bitmap) bitmap.close();
+      if (fallbackObjectUrl) URL.revokeObjectURL(fallbackObjectUrl);
+      return file;
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (bitmap) {
+      ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
+      bitmap.close();
+    } else if (fallbackImg) {
+      ctx.drawImage(fallbackImg, 0, 0, targetWidth, targetHeight);
+      if (fallbackObjectUrl) URL.revokeObjectURL(fallbackObjectUrl);
+    }
+
+    const encodeCanvas = (mime: string, quality: number) =>
+      new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), mime, quality));
+
+    let outBlob = await encodeCanvas('image/webp', 0.94);
+    let outExt = 'webp';
+    let outMime = 'image/webp';
+
+    if (!outBlob || outBlob.type !== 'image/webp') {
+      const isPng = file.type === 'image/png' || lowerName.endsWith('.png');
+      outMime = isPng ? 'image/png' : 'image/jpeg';
+      outExt = isPng ? 'png' : 'jpg';
+      outBlob = await encodeCanvas(outMime, 0.93);
+    }
+
+    if (!outBlob || outBlob.size === 0 || outBlob.size >= file.size) {
+      return file;
+    }
+
+    const baseName = file.name.replace(/\.[^/.]+$/, '') || 'photo';
+    return new File([outBlob], `${baseName}.${outExt}`, {
+      type: outMime,
+      lastModified: file.lastModified
+    });
+  } catch {
+    return file;
+  }
+};
+
+interface SmoothImageProps {
+  src: string;
+  alt: string;
+  className?: string;
+  loading?: 'eager' | 'lazy';
+  fetchPriority?: 'high' | 'low' | 'auto';
+  placeholderClassName?: string;
+  disableShimmer?: boolean;
+}
+
+const SmoothImage: React.FC<SmoothImageProps> = ({
+  src,
+  alt,
+  className = '',
+  loading = 'lazy',
+  fetchPriority = 'auto',
+  placeholderClassName = 'bg-teal-dark/10',
+  disableShimmer = false
+}) => {
+  const imgRef = React.useRef<HTMLImageElement | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  React.useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+    } else {
+      setLoaded(false);
+    }
+  }, [src]);
+
+  return (
+    <>
+      {!loaded && !disableShimmer && (
+        <div
+          aria-hidden="true"
+          className={`absolute inset-0 animate-pulse pointer-events-none ${placeholderClassName}`}
+        />
+      )}
+      <img
+        ref={imgRef}
+        src={src}
+        alt={alt}
+        loading={loading}
+        decoding="async"
+        fetchPriority={fetchPriority}
+        referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
+        onError={() => setLoaded(true)}
+        className={`${className} transition-[transform,opacity] duration-200 ${loaded ? 'opacity-100' : 'opacity-0'}`}
+      />
+    </>
+  );
+};
+
 export default function App() {
   // Admin Token & Control Panel state (hidden by default unless unlocked with ?safari=B)
   const [isAdmin, setIsAdmin] = useState(() => {
@@ -797,6 +998,14 @@ export default function App() {
     return '';
   });
 
+  const [heroVideoPoster, setHeroVideoPoster] = useState<string>(() => {
+    const saved = localStorage.getItem('safari_dynamic_hero_video_poster');
+    if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && !saved.startsWith('blob:')) {
+      return saved.trim();
+    }
+    return '';
+  });
+
   const [heroBgVideo, setHeroBgVideo] = useState<string>(() => {
     const saved = localStorage.getItem('safari_dynamic_hero_video');
     if (saved && saved !== 'undefined' && saved !== 'null' && saved.trim() !== '' && !saved.startsWith('blob:')) {
@@ -827,7 +1036,14 @@ export default function App() {
         src: `https://www.youtube.com/embed/${id}?autoplay=1&mute=1&loop=1&playlist=${id}&controls=0&rel=0&playsinline=1&modestbranding=1`
       };
     }
-    return { isYoutube: false, src: uploadedVideoPreviewCache.get(trimmed) || trimmed };
+    const preResolvedMap = typeof window !== 'undefined'
+      ? (window as Window & { __safariHeroVideoBlobMap?: Record<string, string> }).__safariHeroVideoBlobMap
+      : undefined;
+    const cachedSrc = uploadedVideoPreviewCache.get(trimmed) || preResolvedMap?.[trimmed];
+    if (cachedSrc && !uploadedVideoPreviewCache.has(trimmed)) {
+      uploadedVideoPreviewCache.set(trimmed, cachedSrc);
+    }
+    return { isYoutube: false, src: cachedSrc || trimmed };
   };
 
   void heroCacheRevision;
@@ -842,6 +1058,11 @@ export default function App() {
     }
     if (!resolvedHeroVideoSrc) {
       setHeroVideoReady(false);
+    } else {
+      cleanupWarmHeroVideos();
+      if (heroVideoElRef.current && 'fetchPriority' in heroVideoElRef.current) {
+        (heroVideoElRef.current as HTMLVideoElement & { fetchPriority?: string }).fetchPriority = 'high';
+      }
     }
   }, [resolvedHeroVideoSrc]);
 
@@ -900,8 +1121,15 @@ export default function App() {
           }
         }
 
-        // Let frame 1 render first, then pre-cache the video via 4 parallel Range connections
-        await new Promise((r) => setTimeout(r, 250));
+        // Start pre-caching hero video rapidly (after above-the-fold load settles, max 650ms wait) so it feels instant like photos
+        if (document.readyState !== 'complete') {
+          await Promise.race([
+            new Promise<void>((resolve) => window.addEventListener('load', () => resolve(), { once: true })),
+            new Promise<void>((resolve) => setTimeout(resolve, 650))
+          ]);
+        } else {
+          await new Promise((r) => setTimeout(r, 120));
+        }
         if (cancelled) return;
 
         const headRes = await fetch(absUrl.href, { method: 'HEAD', signal: controller.signal });
@@ -943,7 +1171,7 @@ export default function App() {
         };
 
         await Promise.all(
-          Array.from({ length: Math.min(4, totalParts) }, () => worker())
+          Array.from({ length: Math.min(2, totalParts) }, () => worker())
         );
         if (cancelled) return;
 
@@ -1019,6 +1247,117 @@ export default function App() {
     };
   }, []);
 
+  // Extracts crisp near-lossless WebP poster from opening frame of hero video so hero paints at photo speed
+  const extractVideoPosterFrame = (videoSrc: string): Promise<File | null> => {
+    return new Promise((resolve) => {
+      const video = document.createElement('video');
+      let settled = false;
+      const done = (file: File | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        try {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        } catch {}
+        resolve(file);
+      };
+      const timeoutId = window.setTimeout(() => done(null), 3500);
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = 'auto';
+
+      const captureFrame = () => {
+        try {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          if (!vw || !vh) {
+            done(null);
+            return;
+          }
+          const scale = Math.min(1, 1920 / Math.max(vw, vh));
+          const cw = Math.max(1, Math.round(vw * scale));
+          const ch = Math.max(1, Math.round(vh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            done(null);
+            return;
+          }
+          ctx.drawImage(video, 0, 0, cw, ch);
+          canvas.toBlob(
+            (blob) => {
+              if (blob && blob.size > 0) {
+                done(new File([blob], 'hero-poster.webp', { type: 'image/webp' }));
+              } else {
+                done(null);
+              }
+            },
+            'image/webp',
+            0.92
+          );
+        } catch {
+          done(null);
+        }
+      };
+
+      video.onloadeddata = () => {
+        const dur = Number.isFinite(video.duration) ? video.duration : 0;
+        const seekTarget = dur > 0.3 ? 0.1 : 0;
+        if (seekTarget > 0) {
+          video.onseeked = captureFrame;
+          try {
+            video.currentTime = seekTarget;
+          } catch {
+            captureFrame();
+          }
+        } else {
+          captureFrame();
+        }
+      };
+      video.onerror = () => done(null);
+      video.src = videoSrc;
+    });
+  };
+
+  // Compresses ONLY hero background video on cPanel server (visually lossless CRF-18 + strips muted audio + faststart)
+  const triggerHeroVideoServerCompression = async (videoUrl: string) => {
+    const clean = videoUrl.trim();
+    if (!clean || (!clean.startsWith('./uploads/') && !clean.startsWith('uploads/'))) return;
+    try {
+      const res = await fetch('./api.php?action=optimize_hero_video', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: clean })
+      });
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) return;
+      const data = await res.json();
+      if (data && data.ok && data.optimized) {
+        if ('caches' in window) {
+          try {
+            const absOld = new URL(clean, window.location.href).href;
+            caches.open('safari-video-cache-v1').then((c) => c.delete(absOld)).catch(() => {});
+          } catch {}
+        }
+        if (typeof data.url === 'string' && data.url.trim() && data.url.trim() !== clean) {
+          const nextUrl = data.url.trim();
+          const prevPreview = uploadedVideoPreviewCache.get(clean);
+          if (prevPreview) {
+            uploadedVideoPreviewCache.set(nextUrl, prevPreview);
+          }
+          setHeroBgVideo(nextUrl);
+          localStorage.setItem('safari_dynamic_hero_video', nextUrl);
+        }
+      }
+    } catch {
+      // Silently ignore when FFmpeg is unavailable on shared hosting
+    }
+  };
+
   const handleHeroVideoUpload = async (file: File) => {
     const isVideoMime = file.type.startsWith('video/');
     const isVideoExt = /\.(mp4|webm|mov|m4v|ogg)$/i.test(file.name);
@@ -1039,7 +1378,22 @@ export default function App() {
     setHeroVideoProgress(0);
 
     try {
-      const result = await uploadFileToServer(file, (pct) => setHeroVideoProgress(pct));
+      const posterPromise = extractVideoPosterFrame(instantPreviewUrl).then(async (posterFile) => {
+        if (!posterFile) return '';
+        const up = await uploadFileToServer(posterFile);
+        return up.url || '';
+      });
+
+      const [result, uploadedPosterUrl] = await Promise.all([
+        uploadFileToServer(file, (pct) => setHeroVideoProgress(pct)),
+        posterPromise
+      ]);
+
+      if (uploadedPosterUrl) {
+        setHeroVideoPoster(uploadedPosterUrl);
+        safeSetLocalStorage('safari_dynamic_hero_video_poster', uploadedPosterUrl);
+      }
+
       if (result.url) {
         try {
           await clearHeroVideoFromIDB();
@@ -1050,7 +1404,11 @@ export default function App() {
         setHeroBgVideo(result.url);
         localStorage.setItem('safari_dynamic_hero_video', result.url);
         localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
-        const savedLive = await syncToLiveSite({ heroBgVideo: result.url }, true);
+        const savedLive = await syncToLiveSite(
+          { heroBgVideo: result.url, heroVideoPoster: uploadedPosterUrl || heroVideoPoster },
+          true
+        );
+        triggerHeroVideoServerCompression(result.url);
         if (savedLive) {
           triggerAdminStatus('🎬 Hero video saved to live site!');
         } else {
@@ -1096,8 +1454,10 @@ export default function App() {
     }
     setHeroVideoReady(false);
     setHeroBgVideo('');
+    setHeroVideoPoster('');
     localStorage.removeItem('safari_dynamic_hero_video');
     localStorage.removeItem('safari_dynamic_hero_video_mode');
+    localStorage.removeItem('safari_dynamic_hero_video_poster');
     markConfigDirty();
     triggerAdminStatus('🔄 Hero background switched back to image!');
   };
@@ -1420,6 +1780,14 @@ export default function App() {
             localStorage.removeItem('safari_dynamic_hero_bg');
           }
         }
+        if (typeof cfg.heroVideoPoster === 'string') {
+          setHeroVideoPoster(cfg.heroVideoPoster);
+          if (cfg.heroVideoPoster.trim() !== '') {
+            safeSetLocalStorage('safari_dynamic_hero_video_poster', cfg.heroVideoPoster.trim());
+          } else {
+            localStorage.removeItem('safari_dynamic_hero_video_poster');
+          }
+        }
         if (typeof cfg.heroBgVideo === 'string') {
           if (heroVideoBlobUrlRef.current) {
             URL.revokeObjectURL(heroVideoBlobUrlRef.current);
@@ -1504,13 +1872,14 @@ export default function App() {
 
   // Explicitly sync current cPanel configuration to ./api.php (live site)
   const syncToLiveSite = async (
-    overrides?: { heroBgVideo?: string; updatesVideoUrl?: string },
+    overrides?: { heroBgVideo?: string; heroVideoPoster?: string; updatesVideoUrl?: string },
     silentStatus = false
   ): Promise<boolean> => {
     if (syncStatus === 'syncing') return false;
     setSyncStatus('syncing');
     const sanitizeMediaField = (val: string) => (val.startsWith('blob:') ? '' : val);
     const resolvedHeroVideo = overrides?.heroBgVideo !== undefined ? overrides.heroBgVideo : heroBgVideo;
+    const resolvedHeroPoster = overrides?.heroVideoPoster !== undefined ? overrides.heroVideoPoster : heroVideoPoster;
     const resolvedUpdatesVideo = overrides?.updatesVideoUrl !== undefined ? overrides.updatesVideoUrl : updatesVideoUrl;
     const fullConfig = {
       rooms,
@@ -1519,6 +1888,7 @@ export default function App() {
       testimonials,
       heroBgImage: sanitizeMediaField(heroBgImage),
       heroBgVideo: sanitizeMediaField(resolvedHeroVideo),
+      heroVideoPoster: sanitizeMediaField(resolvedHeroPoster),
       updatesVideoUrl: sanitizeMediaField(resolvedUpdatesVideo),
       brandLogoImage: brandLogoImage ? sanitizeMediaField(brandLogoImage) : SAFARI_LODGE_LOGO,
       diningPhotos: diningPhotos.map(sanitizeMediaField),
@@ -1548,6 +1918,18 @@ export default function App() {
         setSyncStatus('synced');
         if (!silentStatus) {
           triggerAdminStatus('✅ Changes synced to live site!');
+        }
+        if (!sessionStorage.getItem('safari_uploads_optimized_v2')) {
+          sessionStorage.setItem('safari_uploads_optimized_v2', '1');
+          fetch('./api.php?action=optimize_uploads', { method: 'POST' }).catch(() => {});
+        }
+        if (
+          resolvedHeroVideo &&
+          !resolvedHeroVideo.startsWith('blob:') &&
+          !sessionStorage.getItem('safari_hero_video_optimized_v1')
+        ) {
+          sessionStorage.setItem('safari_hero_video_optimized_v1', '1');
+          triggerHeroVideoServerCompression(resolvedHeroVideo);
         }
         return true;
       } else {
@@ -1724,7 +2106,7 @@ export default function App() {
     }, 4500);
   };
 
-  // Read original file at full quality without any resizing or JPEG compression
+  // Read file as data URL fallback when PHP backend is offline
   const readOriginalFileAsDataUrl = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
@@ -1734,23 +2116,28 @@ export default function App() {
     });
   };
 
-  // Upload original image file to server first, or read original file locally only when PHP backend is offline
-  const processAndSetImage = async (file: File, onDone: (imageUrl: string) => void) => {
+  // Near-lossless optimization to crisp 2K WebP before uploading to server
+  const processAndSetImage = async (
+    file: File,
+    onDone: (imageUrl: string) => void,
+    options?: { maxDimension?: number }
+  ) => {
     setCompressingImage(true);
     try {
-      const result = await uploadFileToServer(file);
+      const optimizedFile = await optimizeImageForWeb(file, options?.maxDimension ?? 2560);
+      const result = await uploadFileToServer(optimizedFile);
       if (result.url) {
         onDone(result.url);
-        triggerAdminStatus('⚡ Original photo uploaded to server!');
+        triggerAdminStatus('⚡ Near-lossless photo uploaded to server!');
         return;
       }
       if (result.serverError) {
         triggerAdminStatus(`⚠️ Upload rejected by server: ${result.serverError}`);
         return;
       }
-      const dataUrl = await readOriginalFileAsDataUrl(file);
+      const dataUrl = await readOriginalFileAsDataUrl(optimizedFile);
       onDone(dataUrl);
-      triggerAdminStatus('⚡ Original photo loaded locally (PHP offline)!');
+      triggerAdminStatus('⚡ Photo optimized locally (PHP offline)!');
     } catch (err) {
       console.error('Failed to process image file', err);
       triggerAdminStatus('⚠️ Failed to load file from disk!');
@@ -1883,27 +2270,37 @@ export default function App() {
     }
     setCompressingImage(true);
     try {
-      const uploaded: GalleryItem[] = [];
+      const results: Array<GalleryItem | null> = new Array(files.length).fill(null);
       let serverErrMsg = '';
-      for (let idx = 0; idx < files.length; idx++) {
-        const file = files[idx];
-        const res = await uploadFileToServer(file);
-        let url: string | null = res.url;
-        if (!url) {
-          if (res.serverError) {
-            serverErrMsg = res.serverError;
-            continue;
+      let nextIdx = 0;
+
+      const worker = async () => {
+        while (true) {
+          const idx = nextIdx++;
+          if (idx >= files.length) break;
+          const rawFile = files[idx];
+          const optimized = await optimizeImageForWeb(rawFile, 2560);
+          const res = await uploadFileToServer(optimized);
+          let url: string | null = res.url;
+          if (!url) {
+            if (res.serverError) {
+              serverErrMsg = res.serverError;
+              continue;
+            }
+            url = await readOriginalFileAsDataUrl(optimized);
           }
-          url = await readOriginalFileAsDataUrl(file);
+          const cleanTitle = rawFile.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || `Lodge Gallery ${galleryItems.length + idx + 1}`;
+          results[idx] = {
+            id: `g-${Date.now()}-${idx}`,
+            title: cleanTitle,
+            category: 'Lodge',
+            imageUrl: url
+          };
         }
-        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() || `Lodge Gallery ${galleryItems.length + idx + 1}`;
-        uploaded.push({
-          id: `g-${Date.now()}-${idx}`,
-          title: cleanTitle,
-          category: 'Lodge',
-          imageUrl: url
-        });
-      }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(3, files.length) }, () => worker()));
+      const uploaded = results.filter((item): item is GalleryItem => item !== null);
       if (uploaded.length > 0) {
         const updated = [...galleryItems, ...uploaded];
         setGalleryItems(updated);
@@ -1912,7 +2309,7 @@ export default function App() {
         triggerAdminStatus(
           serverErrMsg
             ? `🎉 Added ${uploaded.length} photo(s). Some failed: ${serverErrMsg}`
-            : `🎉 Added ${uploaded.length} photo${uploaded.length > 1 ? 's' : ''} to Photo Gallery!`
+            : `🎉 Added ${uploaded.length} near-lossless photo${uploaded.length > 1 ? 's' : ''} to Photo Gallery!`
         );
       } else if (serverErrMsg) {
         triggerAdminStatus(`⚠️ Server upload error: ${serverErrMsg}`);
@@ -1924,6 +2321,69 @@ export default function App() {
       setCompressingImage(false);
     }
   };
+
+  // Immediately preload & decode ALL primary box photos as soon as the site opens, then secondary slides
+  useEffect(() => {
+    preloadImageUrl(heroBgImage || heroVideoPoster, 'high');
+    preloadImageUrl(brandLogoImage, 'high');
+    rooms.forEach((r) => preloadImageUrl(r.imageUrl, 'high'));
+
+    const activeDining = diningPhotos.filter((p): p is string => Boolean(p && p.trim()));
+    if (activeDining.length > 0) {
+      const idx = diningPhotoIndex % activeDining.length;
+      preloadImageUrl(activeDining[idx], 'high');
+    }
+
+    amenities.forEach((a) => preloadImageUrl(a.logoUrl, 'high'));
+
+    if (galleryItems.length > 0) {
+      const safeIdx = Math.min(galleryIndex, galleryItems.length - 1);
+      preloadImageUrl(galleryItems[safeIdx]?.imageUrl, 'high');
+    }
+
+    const timer = window.setTimeout(() => {
+      rooms.forEach((r) => preloadImageUrl(r.secondaryImageUrl, 'auto'));
+      activeDining.forEach((url) => preloadImageUrl(url, 'auto'));
+      galleryItems.forEach((item) => preloadImageUrl(item.imageUrl, 'auto'));
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [heroBgImage, heroVideoPoster, brandLogoImage, rooms, diningPhotos, diningPhotoIndex, amenities, galleryItems, galleryIndex]);
+
+  // Silently optimize oversized uploads (>500 KB), compress hero video losslessly, and backfill hero video poster
+  useEffect(() => {
+    if (!isAdminPanelOpen) return;
+    if (!sessionStorage.getItem('safari_uploads_optimized_v2')) {
+      sessionStorage.setItem('safari_uploads_optimized_v2', '1');
+      fetch('./api.php?action=optimize_uploads', { method: 'POST' }).catch(() => {});
+    }
+    if (
+      heroBgVideo &&
+      !heroBgVideo.startsWith('blob:') &&
+      !sessionStorage.getItem('safari_hero_video_optimized_v1')
+    ) {
+      sessionStorage.setItem('safari_hero_video_optimized_v1', '1');
+      triggerHeroVideoServerCompression(heroBgVideo);
+    }
+    if (
+      heroBgVideo &&
+      !heroBgVideo.startsWith('blob:') &&
+      !heroVideoPoster &&
+      !resolveHeroVideoMedia(heroBgVideo).isYoutube &&
+      !sessionStorage.getItem('safari_hero_poster_backfill_v1')
+    ) {
+      sessionStorage.setItem('safari_hero_poster_backfill_v1', '1');
+      const mediaSrc = resolveHeroVideoMedia(heroBgVideo).src;
+      extractVideoPosterFrame(mediaSrc).then(async (posterFile) => {
+        if (!posterFile) return;
+        const up = await uploadFileToServer(posterFile);
+        if (up.url) {
+          setHeroVideoPoster(up.url);
+          safeSetLocalStorage('safari_dynamic_hero_video_poster', up.url);
+          await syncToLiveSite({ heroVideoPoster: up.url }, true);
+        }
+      }).catch(() => {});
+    }
+  }, [isAdminPanelOpen, heroBgVideo, heroVideoPoster]);
 
   const handleAddGalleryPhotoUrl = () => {
     const trimmed = galleryQuickUrl.trim();
@@ -2209,9 +2669,10 @@ export default function App() {
 
   const hasHeroImage = Boolean(heroBgImage && heroBgImage.trim());
   const hasHeroVideo = Boolean(heroBgVideo && heroBgVideo.trim());
-  const hasHeroMedia = hasHeroImage || hasHeroVideo;
+  const heroBgDisplayImage = (heroBgImage && heroBgImage.trim()) || (hasHeroVideo ? heroVideoPoster.trim() : '');
+  const hasHeroMedia = Boolean(heroBgDisplayImage) || hasHeroVideo;
   const heroVideoIsYoutube = hasHeroVideo && resolveHeroVideoMedia(heroBgVideo).isYoutube;
-  const isHeroMediaVisible = hasHeroImage || (hasHeroVideo && (heroVideoIsYoutube || heroVideoReady));
+  const isHeroMediaVisible = Boolean(heroBgDisplayImage) || (hasHeroVideo && (heroVideoIsYoutube || heroVideoReady));
   const useLightHeader = isScrolled || !isHeroMediaVisible;
 
   return (
@@ -2244,6 +2705,9 @@ export default function App() {
                 src={brandLogoImage} 
                 className="w-full h-full object-contain rounded-full" 
                 alt="Safari Wildlife Logo" 
+                loading="eager"
+                decoding="async"
+                fetchPriority="high"
                 referrerPolicy="no-referrer"
               />
             </div>
@@ -2305,12 +2769,14 @@ export default function App() {
         {/* Parallax Background Imagery / Video */}
         {hasHeroMedia && (
           <div className="absolute inset-0">
-            {heroBgImage && (
-              <img
-                src={heroBgImage}
+            {heroBgDisplayImage && (
+              <SmoothImage
+                src={heroBgDisplayImage}
                 alt="Safari Wildlife Lodge Courtyard"
-                className="w-full h-full object-cover opacity-100"
-                referrerPolicy="no-referrer"
+                loading="eager"
+                fetchPriority="high"
+                placeholderClassName="bg-zinc-900/10"
+                className="w-full h-full object-cover"
               />
             )}
             {heroBgVideo && (() => {
@@ -2331,7 +2797,7 @@ export default function App() {
                   key={heroMedia.src}
                   ref={heroVideoElRef}
                   src={heroMedia.src}
-                  poster={heroBgImage || undefined}
+                  poster={heroBgDisplayImage || undefined}
                   autoPlay
                   loop
                   muted
@@ -2617,11 +3083,13 @@ export default function App() {
                 <div className="relative h-64 sm:h-72 overflow-hidden border-b border-brass/20">
                   {roomPhotos.length > 0 && activePhotoSrc ? (
                     <>
-                      <img
+                      <SmoothImage
                         src={activePhotoSrc}
                         alt={`${room.name} - Photo ${activePhotoIdx + 1}`}
+                        loading="eager"
+                        fetchPriority="high"
+                        placeholderClassName="bg-teal-dark/10"
                         className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
-                        referrerPolicy="no-referrer"
                       />
                       <button
                         type="button"
@@ -2812,11 +3280,13 @@ export default function App() {
                   <div className={`relative h-80 sm:h-[420px] rounded-2xl overflow-hidden border border-brass/30 group ${activeDiningPhotos.length > 0 ? 'shadow-md' : ''}`}>
                     {activeDiningPhotos.length > 0 && activeSrc ? (
                       <>
-                        <img
+                        <SmoothImage
                           src={activeSrc}
                           alt={`Safari Dining Area - Photo ${activeIdx + 1}`}
+                          loading="eager"
+                          fetchPriority="high"
+                          placeholderClassName="bg-teal-dark/10"
                           className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
-                          referrerPolicy="no-referrer"
                         />
                         <button
                           type="button"
@@ -2971,13 +3441,15 @@ export default function App() {
               >
                 <div className="flex items-start sm:items-center gap-4 sm:gap-5 flex-1">
                   {/* Amenity Photo Frame (zero white border when photo is added) */}
-                  <div className={`w-14 h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden ${amen.logoUrl ? '' : 'border border-brass/30'}`}>
+                  <div className={`relative w-14 h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden ${amen.logoUrl ? '' : 'border border-brass/30'}`}>
                     {amen.logoUrl ? (
-                      <img
+                      <SmoothImage
                         src={amen.logoUrl}
                         alt={`${amen.name} logo`}
+                        loading="eager"
+                        fetchPriority="high"
+                        placeholderClassName="bg-white/10"
                         className="w-full h-full object-cover"
-                        referrerPolicy="no-referrer"
                       />
                     ) : null}
                   </div>
@@ -3105,11 +3577,13 @@ export default function App() {
                         }}
                         className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing select-none flex flex-col justify-end"
                       >
-                        <img
+                        <SmoothImage
                           src={currentGalleryItem.imageUrl}
                           alt={currentGalleryItem.title}
+                          loading="eager"
+                          fetchPriority="high"
+                          placeholderClassName="bg-teal-dark/10"
                           className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                          referrerPolicy="no-referrer"
                         />
                       </motion.div>
                     </AnimatePresence>
@@ -3560,6 +4034,9 @@ export default function App() {
               <img
                 src={zoomedPhoto.src}
                 alt={zoomedPhoto.alt}
+                loading="eager"
+                decoding="async"
+                fetchPriority="high"
                 className="max-w-full max-h-[82vh] w-auto h-auto object-contain rounded-xl shadow-2xl border border-brass/30 bg-black/40"
                 referrerPolicy="no-referrer"
               />
@@ -4208,7 +4685,7 @@ export default function App() {
                         <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 font-bold block">
                           {compressingImage ? 'UPLOADING PHOTOS...' : 'UPLOAD ONE OR MULTIPLE GALLERY PHOTOS'}
                         </span>
-                        <span className="text-[9px] text-zinc-400 font-mono mt-1">Original quality upload (no compression) • Adds directly to Photo Gallery</span>
+                        <span className="text-[9px] text-zinc-400 font-mono mt-1">Fast HD web optimization (WebP) • Adds directly to Photo Gallery</span>
                       </div>
 
                       <div className="flex flex-col justify-center space-y-2 bg-zinc-950/60 p-4 rounded-lg border border-zinc-800">
@@ -4430,9 +4907,13 @@ export default function App() {
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
                                     if (file) {
-                                      processAndSetImage(file, (base64) => {
-                                        setAmenityForm(prev => ({ ...prev, logoUrl: base64 }));
-                                      });
+                                      processAndSetImage(
+                                        file,
+                                        (base64) => {
+                                          setAmenityForm(prev => ({ ...prev, logoUrl: base64 }));
+                                        },
+                                        { maxDimension: 512 }
+                                      );
                                     }
                                     e.target.value = '';
                                   }}
@@ -4547,15 +5028,19 @@ export default function App() {
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
                                     if (file) {
-                                      processAndSetImage(file, (base64) => {
-                                        const updated = amenities.map(item =>
-                                          item.id === amen.id ? { ...item, logoUrl: base64 } : item
-                                        );
-                                        setAmenities(updated);
-                                        safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
-                                        markConfigDirty();
-                                        triggerAdminStatus(`✅ Photo updated for ${amen.name}!`);
-                                      });
+                                      processAndSetImage(
+                                        file,
+                                        (base64) => {
+                                          const updated = amenities.map(item =>
+                                            item.id === amen.id ? { ...item, logoUrl: base64 } : item
+                                          );
+                                          setAmenities(updated);
+                                          safeSetLocalStorage('safari_dynamic_amenities', JSON.stringify(updated));
+                                          markConfigDirty();
+                                          triggerAdminStatus(`✅ Photo updated for ${amen.name}!`);
+                                        },
+                                        { maxDimension: 512 }
+                                      );
                                     }
                                     e.target.value = '';
                                   }}
@@ -4665,12 +5150,16 @@ export default function App() {
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
                                 if (file) {
-                                  processAndSetImage(file, (base64) => {
-                                    setBrandLogoImage(base64);
-                                    safeSetLocalStorage('safari_dynamic_logo', base64);
-                                    markConfigDirty();
-                                    triggerAdminStatus('🎉 Brand logo successfully updated!');
-                                  });
+                                  processAndSetImage(
+                                    file,
+                                    (base64) => {
+                                      setBrandLogoImage(base64);
+                                      safeSetLocalStorage('safari_dynamic_logo', base64);
+                                      markConfigDirty();
+                                      triggerAdminStatus('🎉 Brand logo successfully updated!');
+                                    },
+                                    { maxDimension: 512 }
+                                  );
                                 }
                                 e.target.value = '';
                               }}
@@ -4831,6 +5320,8 @@ export default function App() {
                                     heroVideoBlobUrlRef.current = null;
                                   }
                                   setHeroBgVideo(val);
+                                  setHeroVideoPoster('');
+                                  localStorage.removeItem('safari_dynamic_hero_video_poster');
                                   if (val.trim()) {
                                     localStorage.setItem('safari_dynamic_hero_video', val.trim());
                                     localStorage.setItem('safari_dynamic_hero_video_mode', 'url');
@@ -4876,7 +5367,7 @@ export default function App() {
                             <span className="text-[11px] font-mono uppercase tracking-widest text-zinc-100 block font-bold">
                               {compressingImage ? 'UPLOADING...' : 'UPLOAD BACKGROUND IMAGE'}
                             </span>
-                            <span className="text-[9px] text-zinc-500 font-mono mt-1">Original quality upload (no compression)</span>
+                            <span className="text-[9px] text-zinc-500 font-mono mt-1">Fast HD web optimization (WebP)</span>
                           </div>
 
                           {/* Paste Web Address */}

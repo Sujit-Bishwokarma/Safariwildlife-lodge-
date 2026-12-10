@@ -73,6 +73,10 @@ DirectoryIndex index.html
     Header set Accept-Ranges "bytes"
     Header set Cache-Control "public, max-age=2592000"
   </FilesMatch>
+
+  <FilesMatch "\.(jpg|jpeg|png|webp|gif|avif|svg|ico|jfif)$">
+    Header set Cache-Control "public, max-age=2592000"
+  </FilesMatch>
 </IfModule>
 
 <IfModule mod_setenvif.c>

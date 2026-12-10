@@ -5,6 +5,7 @@
   "testimonials": null,
   "heroBgImage": "",
   "heroBgVideo": "",
+  "heroVideoPoster": "",
   "updatesVideoUrl": "",
   "brandLogoImage": "./logo.png",
   "diningPhotos": ["", "", "", "", "", ""],
